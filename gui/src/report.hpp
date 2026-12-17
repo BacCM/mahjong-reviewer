@@ -1,0 +1,114 @@
+#pragma once
+
+#include <gtk/gtk.h>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct Move {
+    std::string type;
+    int actor = -1;
+    std::string pai;
+    bool tsumogiri = false;
+};
+
+struct Fuuro {
+    std::string type;
+    std::string pai;
+    std::vector<std::string> consumed;
+};
+
+struct Candidate {
+    std::vector<Move> moves;
+    bool has_review = false;
+    double houjuu_prob = 0.0;
+    double houjuu_value = 0.0;
+    double pt_exp_after = 0.0;
+    double pt_exp_total = 0.0;
+};
+
+struct Entry {
+    int junme = 0;
+    int tiles_left = 0;
+    int last_actor = 0;
+    std::string tile;
+    std::vector<std::string> tehai;
+    std::vector<Fuuro> fuuros;
+    std::vector<Move> expected;
+    std::vector<Move> actual;
+    std::vector<Candidate> details;
+    std::string acceptance;
+};
+
+struct Kyoku {
+    int kyoku = 0;
+    int honba = 0;
+    std::vector<Entry> entries;
+};
+
+struct Report {
+    std::string engine;
+    int player_id = 0;
+    int total_reviewed = 0;
+    double rating = 0.0;
+    std::string review_time;
+    std::string loading_time;
+    std::vector<Kyoku> kyokus;
+};
+
+// Parses a review JSON file produced by `mjai-reviewer --json -o FILE`.
+// On failure returns false and fills `error`.
+bool load_report(const std::string &path, Report &out, std::string &error);
+
+// A native GTK report widget. Owns its parsed data.
+class ReportView {
+public:
+    ReportView();
+    ~ReportView();
+
+    GtkWidget *root() const { return root_; }
+    void set_report(const Report &report);
+    void next_error();
+    void prev_error();
+    void next_kyoku();
+    void prev_kyoku();
+    void set_errors_only(bool errors_only);
+    bool errors_only() const { return errors_only_; }
+
+private:
+    void build_shell();
+    void rebuild_kyoku_list();
+    void show_kyoku(int index, int scroll_ordinal = -1);
+    GtkWidget *build_entry_card(const Entry &e) const;
+    GtkWidget *build_candidate_row(const Candidate &c, double best,
+                                   const Move &expected_move,
+                                   const Move &actual_move) const;
+    int error_ordinal_in_kyoku(int kyoku_index, int entry_index) const;
+    void navigate_error(int direction);
+    void scroll_to_card(int ordinal);
+    static void on_kyoku_selected(GtkListBox *box, GtkListBoxRow *row,
+                                  gpointer user_data);
+    static void on_filter_all(GtkButton *b, gpointer user_data);
+    static void on_filter_errors(GtkButton *b, gpointer user_data);
+    static void on_prev_error(GtkButton *b, gpointer user_data);
+    static void on_next_error(GtkButton *b, gpointer user_data);
+
+    GtkWidget *root_ = nullptr;
+    GtkWidget *summary_ = nullptr;
+    GtkWidget *kyoku_list_ = nullptr;
+    GtkWidget *entries_box_ = nullptr;
+    GtkWidget *entries_scroll_ = nullptr;
+    GtkWidget *kyoku_header_ = nullptr;
+    GtkWidget *filter_all_ = nullptr;
+    GtkWidget *filter_errors_ = nullptr;
+    Report report_;
+    int current_ = 0;
+    bool errors_only_ = false;
+    bool navigating_ = false;
+    int error_cursor_ = -1;
+    std::vector<std::pair<int, int>> error_list_;
+    std::vector<GtkWidget *> entry_widgets_;
+};
+
+std::string kyoku_label(int index);
+std::string move_label(const Move &m);

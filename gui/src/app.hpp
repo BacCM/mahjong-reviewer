@@ -1,0 +1,127 @@
+#pragma once
+
+#include <gtk/gtk.h>
+#include <string>
+#include <vector>
+
+#include "report.hpp"
+
+class App {
+public:
+    App();
+    ~App();
+
+    GtkWidget *window() const { return window_; }
+    void show_home();
+    void set_log_path(const std::string &path);
+    void set_player(int player);
+    void set_kyoku_filter(const std::string &filter);
+    void queue_auto_start();
+    void show_report_file(const std::string &path);
+
+private:
+    void build_ui();
+    void build_topbar(GtkWidget *outer);
+    void build_start_page();
+    void build_prepare_page();
+    void build_progress_page();
+    void load_settings();
+    void save_settings();
+    void open_settings_dialog();
+
+    void show_start();
+    void show_prepare();
+    void show_progress();
+    void show_report();
+
+    void choose_log();
+    void choose_report();
+    void open_log_file(const std::string &path);
+    void open_report_file(const std::string &path);
+    void open_any_file(const std::string &path);
+    void add_recent(const std::string &path);
+    void rebuild_recent();
+
+    void update_prepare_info();
+    bool parse_log_json(const std::string &path, std::vector<std::string> *names,
+                        std::string *rule, std::string *date) const;
+    void update_player_names(const std::vector<std::string> &names);
+
+    void start_review();
+    void cancel_review();
+    void finish_review(bool success, const std::string &error);
+    void set_running(bool running);
+    void show_error(const std::string &text);
+    std::string tail_log() const;
+    void update_progress_line(const std::string &line);
+    void start_progress_timer();
+    void stop_progress_timer();
+
+    static void on_choose_log(GtkButton *, gpointer);
+    static void on_open_report(GtkButton *, gpointer);
+    static void on_start(GtkButton *, gpointer);
+    static void on_cancel(GtkButton *, gpointer);
+    static void on_settings(GtkButton *, gpointer);
+    static void on_back(GtkButton *, gpointer);
+    static void on_window_destroy(GtkWidget *, gpointer);
+    static void on_browse_reviewer(GtkButton *, gpointer);
+    static void on_browse_akochan(GtkButton *, gpointer);
+    static void on_browse_tactics(GtkButton *, gpointer);
+    static void on_recent_clicked(GtkButton *, gpointer);
+    static gboolean on_key_press(GtkWidget *, GdkEventKey *, gpointer);
+    static void on_drag_data(GtkWidget *, GdkDragContext *, gint, gint,
+                             GtkSelectionData *, guint, guint, gpointer);
+    static void on_stderr_line(GObject *, GAsyncResult *, gpointer);
+    static void on_proc_wait(GObject *, GAsyncResult *, gpointer);
+    static gboolean on_progress_timer(gpointer);
+
+    GtkWidget *window_ = nullptr;
+    GtkWidget *stack_ = nullptr;
+    GtkWidget *topbar_ = nullptr;
+    GtkWidget *back_button_ = nullptr;
+    GtkWidget *top_title_ = nullptr;
+    GtkWidget *settings_button_ = nullptr;
+
+    GtkWidget *start_page_ = nullptr;
+    GtkWidget *recent_box_ = nullptr;
+    GtkWidget *drop_label_ = nullptr;
+
+    GtkWidget *prepare_page_ = nullptr;
+    GtkWidget *prepare_info_ = nullptr;
+    GtkWidget *player_combo_ = nullptr;
+    GtkWidget *kyoku_entry_ = nullptr;
+    GtkWidget *start_button_ = nullptr;
+
+    GtkWidget *progress_page_ = nullptr;
+    GtkWidget *progress_bar_ = nullptr;
+    GtkWidget *progress_title_ = nullptr;
+    GtkWidget *progress_stage_ = nullptr;
+    GtkWidget *progress_time_ = nullptr;
+    GtkWidget *cancel_button_ = nullptr;
+    GtkWidget *progress_log_ = nullptr;
+
+    GtkWidget *reviewer_entry_ = nullptr;
+    GtkWidget *akochan_entry_ = nullptr;
+    GtkWidget *tactics_entry_ = nullptr;
+    GtkWidget *threads_spin_ = nullptr;
+    GtkWidget *large_tiles_check_ = nullptr;
+
+    ReportView *report_view_ = nullptr;
+    Report last_report_;
+    bool has_report_ = false;
+    GSubprocess *proc_ = nullptr;
+    GDataInputStream *stderr_stream_ = nullptr;
+    guint progress_timer_ = 0;
+    gint64 progress_start_us_ = 0;
+    bool running_ = false;
+    bool canceled_ = false;
+    bool large_tiles_ = false;
+    int win_width_ = 1180;
+    int win_height_ = 740;
+    std::string log_path_;
+    std::string out_path_;
+    std::string prepare_rule_;
+    std::string prepare_date_;
+    std::vector<std::string> recent_;
+    std::vector<std::string> log_tail_;
+};

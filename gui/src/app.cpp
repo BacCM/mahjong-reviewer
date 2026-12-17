@@ -1,0 +1,1223 @@
+#include "app.hpp"
+#include "tiles.hpp"
+
+#include <gio/gio.h>
+#include <gtk/gtk.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+#ifdef G_OS_WIN32
+#include <windows.h>
+#endif
+
+namespace {
+
+void dbg(const std::string &msg) {
+    static int enabled = g_getenv("MR_DEBUG") ? 1 : 0;
+    if (!enabled) return;
+    std::string dir = std::string(g_get_user_config_dir()) + "/mahjong-reviewer";
+    g_mkdir_with_parents(dir.c_str(), 0700);
+    std::ofstream f(dir + "/gui-debug.log", std::ios::app);
+    f << g_get_real_time() / 1000 << " " << msg << "\n";
+}
+
+void log_handler(const gchar *domain, GLogLevelFlags level, const gchar *message,
+                 gpointer) {
+    std::ostringstream s;
+    s << "GLIB[" << (domain ? domain : "") << "] level=" << (int)level << " "
+      << (message ? message : "");
+    dbg(s.str());
+}
+
+const char *kCss = R"CSS(
+window { background-color: #f4f3ef; }
+.topbar { background-color: #ffffff; border-bottom: 1px solid #dddbd4; padding: 8px 12px; }
+.brand { font-size: 22px; font-weight: bold; }
+.subtitle { color: #6b6457; }
+.dropzone { background-color: #ffffff; border: 2px dashed #c9c3b5; border-radius: 12px; padding: 26px; }
+.dropzone:hover { border-color: #a89f8b; background-color: #fffdf7; }
+.card { background-color: #ffffff; border: 1px solid #dedbd2; border-radius: 8px; padding: 10px; }
+.card:hover { border-color: #c6c0b2; }
+.badge { border-radius: 10px; padding: 2px 10px; font-weight: bold; }
+.badge-agree { background-color: #1e8e3e; color: #ffffff; }
+.badge-tolerable { background-color: #f9ab00; color: #000000; }
+.badge-disagree { background-color: #d93025; color: #ffffff; }
+.dim { color: #6b665b; }
+.best { font-weight: bold; }
+.mono { font-family: monospace; font-size: 11px; }
+.cand-row { padding: 2px 4px; border-radius: 4px; }
+.expected-row { background-color: #e6f4ea; }
+.actual-row { background-color: #e8f0fe; }
+list row:selected { background-color: #cfe3ff; }
+list row:selected label { color: #15233b; }
+.filter-active { background-image: none; background-color: #2f6fd0; color: #ffffff; }
+button.filter-active { background-image: none; background-color: #2f6fd0; color: #ffffff; border-color: #2f6fd0; }
+.big-title { font-size: 26px; font-weight: bold; }
+.section-title { font-size: 15px; font-weight: bold; color: #4a4438; }
+.recent-button { padding: 4px 8px; }
+.note { color: #6b6457; }
+)CSS";
+
+std::string exe_dir() {
+#ifdef G_OS_WIN32
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0) return ".";
+    gchar *u = g_utf16_to_utf8(reinterpret_cast<gunichar2 *>(buf), -1, nullptr,
+                               nullptr, nullptr);
+    if (!u) return ".";
+    std::string p(u);
+    g_free(u);
+    for (char &c : p)
+        if (c == '\\') c = '/';
+    auto pos = p.find_last_of('/');
+    return pos == std::string::npos ? std::string(".") : p.substr(0, pos);
+#else
+    gchar *link = g_file_read_link("/proc/self/exe", nullptr);
+    if (!link) return ".";
+    std::string p(link);
+    g_free(link);
+    auto pos = p.find_last_of('/');
+    return pos == std::string::npos ? std::string(".") : p.substr(0, pos);
+#endif
+}
+
+bool exists(const std::string &p) {
+    return !p.empty() && g_file_test(p.c_str(), G_FILE_TEST_EXISTS);
+}
+
+std::string pick_path(const std::vector<std::string> &candidates) {
+    for (const auto &c : candidates)
+        if (exists(c)) return c;
+    return candidates.empty() ? std::string() : candidates.front();
+}
+
+std::string env_or(const char *name) {
+    const char *v = g_getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+std::string exe_name(const char *base) {
+#ifdef G_OS_WIN32
+    return std::string(base) + ".exe";
+#else
+    return std::string(base);
+#endif
+}
+
+std::string default_reviewer() {
+    std::string env = env_or("MR_REVIEWER");
+    if (!env.empty()) return env;
+    std::string d = exe_dir();
+    std::vector<std::string> c;
+    for (const std::string &base : {d, d + "/..", d + "/../.."}) {
+        c.push_back(base + "/" + exe_name("mjai-reviewer"));
+        c.push_back(base + "/third_party/mjai-reviewer/target/release/" +
+                    exe_name("mjai-reviewer"));
+    }
+    c.push_back("D:/fun_files/mahjong/application/third_party/mjai-reviewer/"
+                "target/release/" +
+                exe_name("mjai-reviewer"));
+    return pick_path(c);
+}
+
+std::string default_akochan() {
+    std::string env = env_or("MR_AKOCHAN");
+    if (!env.empty()) return env;
+    std::string d = exe_dir();
+    std::vector<std::string> c;
+    for (const std::string &base : {d, d + "/..", d + "/../.."}) {
+        c.push_back(base + "/akochan");
+        c.push_back(base + "/third_party/akochan");
+    }
+    c.push_back("D:/fun_files/mahjong/application/third_party/akochan");
+    for (const auto &p : c)
+        if (exists(p + "/" + exe_name("system"))) return p;
+    return c.back();
+}
+
+std::string default_tactics() {
+    std::string env = env_or("MR_TACTICS");
+    if (!env.empty()) return env;
+    std::string d = exe_dir();
+    std::vector<std::string> c;
+    for (const std::string &base : {d, d + "/..", d + "/../.."}) {
+        c.push_back(base + "/tactics.json");
+        c.push_back(base + "/third_party/mjai-reviewer/tactics.json");
+    }
+    c.push_back("D:/fun_files/mahjong/application/third_party/mjai-reviewer/"
+                "tactics.json");
+    return pick_path(c);
+}
+
+std::string settings_path() {
+    std::string dir = std::string(g_get_user_config_dir()) + "/mahjong-reviewer";
+    g_mkdir_with_parents(dir.c_str(), 0700);
+    return dir + "/settings.ini";
+}
+
+std::string trimmed(const std::string &s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+std::string nice_progress(const std::string &line) {
+    auto tab = line.find_last_of('\t');
+    std::string out = tab == std::string::npos ? line : line.substr(tab + 1);
+    return trimmed(out);
+}
+
+std::string base_name(const std::string &path) {
+    auto slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string format_elapsed(gint64 us) {
+    long sec = (long)(us / 1000000);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%ld:%02ld", sec / 60, sec % 60);
+    return buf;
+}
+
+std::string kyoku_name(int kyoku) {
+    static const char *rounds[] = {"E", "S", "W", "N"};
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%s%d", rounds[(kyoku / 4) & 3],
+                  kyoku % 4 + 1);
+    return buf;
+}
+
+void browse_for_entry(GtkButton *, gpointer entry_ptr) {
+    GtkWidget *entry = GTK_WIDGET(entry_ptr);
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Выбрать файл", nullptr, GTK_FILE_CHOOSER_ACTION_OPEN, "Отмена",
+        GTK_RESPONSE_CANCEL, "Выбрать", GTK_RESPONSE_ACCEPT, nullptr);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (fn) {
+            gtk_entry_set_text(GTK_ENTRY(entry), fn);
+            g_free(fn);
+        }
+    }
+    gtk_widget_destroy(dialog);
+}
+
+} // namespace
+
+App::App() {
+    if (g_getenv("MR_DEBUG")) g_log_set_default_handler(log_handler, nullptr);
+    build_ui();
+    load_settings();
+    tile_set_large(large_tiles_);
+    show_start();
+}
+
+App::~App() {
+    stop_progress_timer();
+    if (proc_) {
+        g_subprocess_force_exit(proc_);
+        g_object_unref(proc_);
+    }
+    if (stderr_stream_) g_object_unref(stderr_stream_);
+}
+
+void App::on_window_destroy(GtkWidget *widget, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    int w = 0, h = 0;
+    gtk_window_get_size(GTK_WINDOW(widget), &w, &h);
+    if (w > 200 && h > 200) {
+        self->win_width_ = w;
+        self->win_height_ = h;
+    }
+    self->save_settings();
+    self->window_ = nullptr;
+    gtk_main_quit();
+}
+
+void App::build_topbar(GtkWidget *outer) {
+    topbar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(topbar_), "topbar");
+    gtk_box_pack_start(GTK_BOX(outer), topbar_, FALSE, FALSE, 0);
+
+    back_button_ = gtk_button_new_with_label("← Логи");
+    g_signal_connect(back_button_, "clicked", G_CALLBACK(on_back), this);
+    gtk_box_pack_start(GTK_BOX(topbar_), back_button_, FALSE, FALSE, 0);
+
+    top_title_ = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(top_title_), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_xalign(GTK_LABEL(top_title_), 0.0);
+    gtk_widget_set_hexpand(top_title_, TRUE);
+    gtk_box_pack_start(GTK_BOX(topbar_), top_title_, TRUE, TRUE, 0);
+
+    settings_button_ = gtk_button_new_with_label("⚙");
+    gtk_widget_set_tooltip_text(settings_button_, "Настройки (Ctrl+,)");
+    g_signal_connect(settings_button_, "clicked", G_CALLBACK(on_settings), this);
+    gtk_box_pack_start(GTK_BOX(topbar_), settings_button_, FALSE, FALSE, 0);
+}
+
+void App::build_start_page() {
+    start_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_container_set_border_width(GTK_CONTAINER(start_page_), 32);
+
+    GtkWidget *title = gtk_label_new("Локальный разбор игры в маджонг");
+    gtk_style_context_add_class(gtk_widget_get_style_context(title), "big-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(start_page_), title, FALSE, FALSE, 0);
+
+    GtkWidget *sub = gtk_label_new(
+        "akochan · офлайн · tenhou.net/6 JSON");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sub), "subtitle");
+    gtk_label_set_xalign(GTK_LABEL(sub), 0.0);
+    gtk_box_pack_start(GTK_BOX(start_page_), sub, FALSE, FALSE, 0);
+
+    GtkWidget *drop = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_style_context_add_class(gtk_widget_get_style_context(drop), "dropzone");
+    gtk_box_pack_start(GTK_BOX(start_page_), drop, FALSE, FALSE, 0);
+
+    drop_label_ = gtk_label_new(
+        "Перетащите сюда JSON-лог или готовый отчёт");
+    gtk_label_set_xalign(GTK_LABEL(drop_label_), 0.5);
+    gtk_box_pack_start(GTK_BOX(drop), drop_label_, FALSE, FALSE, 0);
+
+    GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_CENTER);
+    GtkWidget *open_log = gtk_button_new_with_label("Открыть лог JSON…");
+    GtkWidget *open_rep = gtk_button_new_with_label("Открыть отчёт…");
+    g_signal_connect(open_log, "clicked", G_CALLBACK(on_choose_log), this);
+    g_signal_connect(open_rep, "clicked", G_CALLBACK(on_open_report), this);
+    gtk_box_pack_start(GTK_BOX(buttons), open_log, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(buttons), open_rep, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(drop), buttons, FALSE, FALSE, 0);
+
+    GtkWidget *recent_title = gtk_label_new("Недавние");
+    gtk_style_context_add_class(gtk_widget_get_style_context(recent_title),
+                                "section-title");
+    gtk_label_set_xalign(GTK_LABEL(recent_title), 0.0);
+    gtk_box_pack_start(GTK_BOX(start_page_), recent_title, FALSE, FALSE, 0);
+
+    recent_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_box_pack_start(GTK_BOX(start_page_), recent_box_, FALSE, FALSE, 0);
+
+    GtkWidget *note = gtk_label_new(
+        "Принимается tenhou.net/6 JSON: log + rule/ver. "
+        "Игрок и правила определяются из файла.");
+    gtk_label_set_line_wrap(GTK_LABEL(note), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(note), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(note), "note");
+    gtk_box_pack_start(GTK_BOX(start_page_), note, FALSE, FALSE, 0);
+
+    GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(bottom, GTK_ALIGN_END);
+    gtk_box_pack_start(GTK_BOX(start_page_), bottom, TRUE, TRUE, 0);
+    GtkWidget *settings = gtk_button_new_with_label("Настройки…");
+    g_signal_connect(settings, "clicked", G_CALLBACK(on_settings), this);
+    gtk_widget_set_valign(settings, GTK_ALIGN_END);
+    gtk_box_pack_start(GTK_BOX(bottom), settings, FALSE, FALSE, 0);
+
+    gtk_stack_add_named(GTK_STACK(stack_), start_page_, "start");
+}
+
+void App::build_prepare_page() {
+    prepare_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(prepare_page_), 32);
+
+    GtkWidget *title = gtk_label_new("Лог готов к разбору");
+    gtk_style_context_add_class(gtk_widget_get_style_context(title), "big-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(prepare_page_), title, FALSE, FALSE, 0);
+
+    prepare_info_ = gtk_label_new(nullptr);
+    gtk_label_set_use_markup(GTK_LABEL(prepare_info_), TRUE);
+    gtk_label_set_line_wrap(GTK_LABEL(prepare_info_), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(prepare_info_), 0.0);
+    gtk_box_pack_start(GTK_BOX(prepare_page_), prepare_info_, FALSE, FALSE, 0);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+
+    GtkWidget *pl = gtk_label_new("Игрок:");
+    gtk_label_set_xalign(GTK_LABEL(pl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), pl, 0, 0, 1, 1);
+    player_combo_ = gtk_combo_box_text_new();
+    for (int i = 0; i < 4; i++) {
+        char buf[16];
+        g_snprintf(buf, sizeof(buf), "%d", i);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(player_combo_), buf);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(player_combo_), 0);
+    gtk_grid_attach(GTK_GRID(grid), player_combo_, 1, 0, 1, 1);
+
+    GtkWidget *kl = gtk_label_new("Раздачи:");
+    gtk_label_set_xalign(GTK_LABEL(kl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), kl, 0, 1, 1, 1);
+    kyoku_entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(kyoku_entry_),
+                                   "пусто = все; например E1,E2.1");
+    gtk_widget_set_size_request(kyoku_entry_, 260, -1);
+    gtk_grid_attach(GTK_GRID(grid), kyoku_entry_, 1, 1, 1, 1);
+
+    start_button_ = gtk_button_new_with_label("Разобрать");
+    gtk_style_context_add_class(gtk_widget_get_style_context(start_button_),
+                                "suggested-action");
+    g_signal_connect(start_button_, "clicked", G_CALLBACK(on_start), this);
+    gtk_grid_attach(GTK_GRID(grid), start_button_, 2, 0, 1, 2);
+
+    gtk_box_pack_start(GTK_BOX(prepare_page_), grid, FALSE, FALSE, 0);
+    gtk_stack_add_named(GTK_STACK(stack_), prepare_page_, "prepare");
+}
+
+void App::build_progress_page() {
+    progress_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(progress_page_), 32);
+
+    progress_title_ = gtk_label_new("Идёт разбор");
+    gtk_style_context_add_class(gtk_widget_get_style_context(progress_title_),
+                                "big-title");
+    gtk_label_set_xalign(GTK_LABEL(progress_title_), 0.0);
+    gtk_box_pack_start(GTK_BOX(progress_page_), progress_title_, FALSE, FALSE, 0);
+
+    progress_bar_ = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(progress_bar_), TRUE);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(progress_bar_), "0%");
+    gtk_box_pack_start(GTK_BOX(progress_page_), progress_bar_, FALSE, FALSE, 0);
+
+    progress_stage_ = gtk_label_new("Запуск akochan…");
+    gtk_label_set_xalign(GTK_LABEL(progress_stage_), 0.0);
+    gtk_box_pack_start(GTK_BOX(progress_page_), progress_stage_, FALSE, FALSE, 0);
+
+    progress_time_ = gtk_label_new("прошло 0:00");
+    gtk_label_set_xalign(GTK_LABEL(progress_time_), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(progress_time_),
+                                "dim");
+    gtk_box_pack_start(GTK_BOX(progress_page_), progress_time_, FALSE, FALSE, 0);
+
+    cancel_button_ = gtk_button_new_with_label("Отмена");
+    g_signal_connect(cancel_button_, "clicked", G_CALLBACK(on_cancel), this);
+    gtk_box_pack_start(GTK_BOX(progress_page_), cancel_button_, FALSE, FALSE, 0);
+
+    GtkWidget *expander = gtk_expander_new("Подробный лог");
+    GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_size_request(scroll, -1, 160);
+    progress_log_ = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(progress_log_), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(progress_log_), TRUE);
+    gtk_container_add(GTK_CONTAINER(scroll), progress_log_);
+    gtk_container_add(GTK_CONTAINER(expander), scroll);
+    gtk_box_pack_start(GTK_BOX(progress_page_), expander, TRUE, TRUE, 0);
+
+    gtk_stack_add_named(GTK_STACK(stack_), progress_page_, "progress");
+}
+
+void App::build_ui() {
+    GtkCssProvider *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css, kCss, -1, nullptr);
+    gtk_style_context_add_provider_for_screen(
+        gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+
+    window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(window_), "Mahjong Reviewer — akochan");
+    gtk_window_set_default_size(GTK_WINDOW(window_), 1180, 740);
+    g_signal_connect(window_, "destroy", G_CALLBACK(on_window_destroy), this);
+
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(window_), outer);
+    build_topbar(outer);
+
+    stack_ = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(stack_),
+                                  GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    gtk_box_pack_start(GTK_BOX(outer), stack_, TRUE, TRUE, 0);
+
+    build_start_page();
+    build_prepare_page();
+    build_progress_page();
+
+    // Hidden model widgets for settings (paths/threads are edited in a dialog).
+    reviewer_entry_ = gtk_entry_new();
+    akochan_entry_ = gtk_entry_new();
+    tactics_entry_ = gtk_entry_new();
+    threads_spin_ = gtk_spin_button_new_with_range(1, 32, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(threads_spin_), 1);
+
+    report_view_ = new ReportView();
+    gtk_stack_add_named(GTK_STACK(stack_), report_view_->root(), "report");
+    gtk_widget_show_all(report_view_->root());
+
+    gtk_widget_add_events(window_, GDK_KEY_PRESS_MASK);
+    g_signal_connect(window_, "key-press-event", G_CALLBACK(on_key_press), this);
+
+    GtkTargetEntry targets[] = {{(gchar *)"text/uri-list", 0, 0}};
+    gtk_drag_dest_set(window_, GTK_DEST_DEFAULT_ALL, targets, 1,
+                      GDK_ACTION_COPY);
+    g_signal_connect(window_, "drag-data-received", G_CALLBACK(on_drag_data),
+                     this);
+
+    gtk_widget_show_all(outer);
+}
+
+void App::load_settings() {
+    GKeyFile *kf = g_key_file_new();
+    std::string path = settings_path();
+    if (g_key_file_load_from_file(kf, path.c_str(), G_KEY_FILE_NONE, nullptr)) {
+        gchar *v = nullptr;
+        v = g_key_file_get_string(kf, "paths", "reviewer", nullptr);
+        gtk_entry_set_text(GTK_ENTRY(reviewer_entry_),
+                           (v && exists(v)) ? v : default_reviewer().c_str());
+        if (v) g_free(v);
+        v = g_key_file_get_string(kf, "paths", "akochan", nullptr);
+        gtk_entry_set_text(GTK_ENTRY(akochan_entry_),
+                           (v && exists(v)) ? v : default_akochan().c_str());
+        if (v) g_free(v);
+        v = g_key_file_get_string(kf, "paths", "tactics", nullptr);
+        gtk_entry_set_text(GTK_ENTRY(tactics_entry_),
+                           (v && exists(v)) ? v : default_tactics().c_str());
+        if (v) g_free(v);
+        gint t = g_key_file_get_integer(kf, "options", "threads", nullptr);
+        if (t > 0) gtk_spin_button_set_value(GTK_SPIN_BUTTON(threads_spin_), t);
+        gboolean large = g_key_file_get_boolean(kf, "options", "large_tiles",
+                                                nullptr);
+        large_tiles_ = large;
+        if (large_tiles_check_)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large_tiles_check_),
+                                         large_tiles_);
+        win_width_ = g_key_file_get_integer(kf, "window", "width", nullptr);
+        win_height_ = g_key_file_get_integer(kf, "window", "height", nullptr);
+        if (win_width_ < 600) win_width_ = 1180;
+        if (win_height_ < 400) win_height_ = 740;
+        recent_.clear();
+        for (int i = 0; i < 8; i++) {
+            std::string key = "file" + std::to_string(i);
+            v = g_key_file_get_string(kf, "recent", key.c_str(), nullptr);
+            if (v && *v && exists(v)) recent_.push_back(v);
+            if (v) g_free(v);
+        }
+    } else {
+        gtk_entry_set_text(GTK_ENTRY(reviewer_entry_), default_reviewer().c_str());
+        gtk_entry_set_text(GTK_ENTRY(akochan_entry_), default_akochan().c_str());
+        gtk_entry_set_text(GTK_ENTRY(tactics_entry_), default_tactics().c_str());
+    }
+    g_key_file_unref(kf);
+    if (window_) gtk_window_resize(GTK_WINDOW(window_), win_width_, win_height_);
+    rebuild_recent();
+}
+
+void App::save_settings() {
+    GKeyFile *kf = g_key_file_new();
+    g_key_file_set_string(kf, "paths", "reviewer",
+                          gtk_entry_get_text(GTK_ENTRY(reviewer_entry_)));
+    g_key_file_set_string(kf, "paths", "akochan",
+                          gtk_entry_get_text(GTK_ENTRY(akochan_entry_)));
+    g_key_file_set_string(kf, "paths", "tactics",
+                          gtk_entry_get_text(GTK_ENTRY(tactics_entry_)));
+    if (threads_spin_)
+        g_key_file_set_integer(kf, "options", "threads",
+                               gtk_spin_button_get_value_as_int(
+                                   GTK_SPIN_BUTTON(threads_spin_)));
+    g_key_file_set_boolean(kf, "options", "large_tiles", large_tiles_);
+    g_key_file_set_integer(kf, "window", "width", win_width_);
+    g_key_file_set_integer(kf, "window", "height", win_height_);
+    for (size_t i = 0; i < recent_.size() && i < 8; i++) {
+        std::string key = "file" + std::to_string(i);
+        g_key_file_set_string(kf, "recent", key.c_str(), recent_[i].c_str());
+    }
+    gsize len = 0;
+    gchar *data = g_key_file_to_data(kf, &len, nullptr);
+    std::string path = settings_path();
+    g_file_set_contents(path.c_str(), data, (gssize)len, nullptr);
+    g_free(data);
+    g_key_file_unref(kf);
+}
+
+void App::open_settings_dialog() {
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+        "Настройки", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
+        "Отмена", GTK_RESPONSE_CANCEL, "Сохранить", GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 780, 300);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 12);
+    gtk_container_add(GTK_CONTAINER(area), grid);
+
+    GtkWidget *reviewer = gtk_entry_new();
+    GtkWidget *akochan = gtk_entry_new();
+    GtkWidget *tactics = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(reviewer),
+                       gtk_entry_get_text(GTK_ENTRY(reviewer_entry_)));
+    gtk_entry_set_text(GTK_ENTRY(akochan),
+                       gtk_entry_get_text(GTK_ENTRY(akochan_entry_)));
+    gtk_entry_set_text(GTK_ENTRY(tactics),
+                       gtk_entry_get_text(GTK_ENTRY(tactics_entry_)));
+    gtk_widget_set_hexpand(reviewer, TRUE);
+    gtk_widget_set_hexpand(akochan, TRUE);
+    gtk_widget_set_hexpand(tactics, TRUE);
+    gtk_widget_set_size_request(reviewer, 520, -1);
+    gtk_widget_set_size_request(akochan, 520, -1);
+    gtk_widget_set_size_request(tactics, 520, -1);
+
+    auto add_row = [&](int row, const char *label, GtkWidget *entry) {
+        GtkWidget *l = gtk_label_new(label);
+        gtk_label_set_xalign(GTK_LABEL(l), 0.0);
+        gtk_grid_attach(GTK_GRID(grid), l, 0, row, 1, 1);
+        gtk_grid_attach(GTK_GRID(grid), entry, 1, row, 1, 1);
+        GtkWidget *b = gtk_button_new_with_label("…");
+        g_signal_connect(b, "clicked", G_CALLBACK(browse_for_entry), entry);
+        gtk_grid_attach(GTK_GRID(grid), b, 2, row, 1, 1);
+    };
+    add_row(0, "mjai-reviewer:", reviewer);
+    add_row(1, "Каталог akochan:", akochan);
+    add_row(2, "tactics.json:", tactics);
+
+    GtkWidget *tl = gtk_label_new("Потоков OpenMP:");
+    gtk_label_set_xalign(GTK_LABEL(tl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), tl, 0, 3, 1, 1);
+    GtkWidget *threads = gtk_spin_button_new_with_range(1, 32, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(threads),
+                              gtk_spin_button_get_value(GTK_SPIN_BUTTON(threads_spin_)));
+    gtk_grid_attach(GTK_GRID(grid), threads, 1, 3, 1, 1);
+
+    GtkWidget *large = gtk_check_button_new_with_label("Крупные плитки");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large), large_tiles_);
+    gtk_grid_attach(GTK_GRID(grid), large, 1, 4, 2, 1);
+
+    gtk_widget_show_all(dialog);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        gtk_entry_set_text(GTK_ENTRY(reviewer_entry_),
+                           gtk_entry_get_text(GTK_ENTRY(reviewer)));
+        gtk_entry_set_text(GTK_ENTRY(akochan_entry_),
+                           gtk_entry_get_text(GTK_ENTRY(akochan)));
+        gtk_entry_set_text(GTK_ENTRY(tactics_entry_),
+                           gtk_entry_get_text(GTK_ENTRY(tactics)));
+        gtk_spin_button_set_value(
+            GTK_SPIN_BUTTON(threads_spin_),
+            gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads)));
+        large_tiles_ = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(large));
+        tile_set_large(large_tiles_);
+        if (has_report_) report_view_->set_report(last_report_);
+        save_settings();
+    }
+    gtk_widget_destroy(dialog);
+}
+
+void App::show_start() {
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "start");
+    gtk_widget_hide(topbar_);
+}
+
+void App::show_prepare() {
+    update_prepare_info();
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "prepare");
+    gtk_widget_show(topbar_);
+    gtk_widget_set_sensitive(back_button_, TRUE);
+    gtk_label_set_text(GTK_LABEL(top_title_),
+                       base_name(log_path_).empty()
+                           ? "Подготовка"
+                           : ("Подготовка · " + base_name(log_path_)).c_str());
+}
+
+void App::show_progress() {
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "progress");
+    gtk_widget_show(topbar_);
+    gtk_widget_set_sensitive(back_button_, FALSE);
+    gtk_label_set_text(GTK_LABEL(top_title_),
+                       ("Разбор · " + base_name(log_path_)).c_str());
+}
+
+void App::show_report() {
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "report");
+    gtk_widget_show(topbar_);
+    gtk_widget_set_sensitive(back_button_, TRUE);
+    gtk_label_set_text(GTK_LABEL(top_title_),
+                       base_name(log_path_).empty()
+                           ? "Отчёт"
+                           : ("Отчёт · " + base_name(log_path_)).c_str());
+}
+
+bool App::parse_log_json(const std::string &path,
+                         std::vector<std::string> *names, std::string *rule,
+                         std::string *date) const {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    nlohmann::json j;
+    try {
+        in >> j;
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (!j.is_object() || !j.contains("log") || !j["log"].is_array())
+        return false;
+    if (!j.contains("rule") && !j.contains("ver") && !j.contains("ref"))
+        return false;
+    if (names) {
+        names->clear();
+        if (j.contains("name") && j["name"].is_array())
+            for (const auto &n : j["name"])
+                names->push_back(n.is_string() ? n.get<std::string>() : "");
+    }
+    if (rule) {
+        rule->clear();
+        if (j.contains("rule") && j["rule"].is_object() &&
+            j["rule"].contains("disp") && j["rule"]["disp"].is_string())
+            *rule = j["rule"]["disp"].get<std::string>();
+    }
+    if (date) {
+        date->clear();
+        if (j.contains("title") && j["title"].is_array() &&
+            j["title"].size() > 1 && j["title"][1].is_string())
+            *date = j["title"][1].get<std::string>();
+    }
+    return true;
+}
+
+void App::update_player_names(const std::vector<std::string> &names) {
+    int active = gtk_combo_box_get_active(GTK_COMBO_BOX(player_combo_));
+    if (active < 0 || active > 3) active = 0;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(player_combo_));
+    for (int i = 0; i < 4; i++) {
+        std::string text = std::to_string(i);
+        if (i < (int)names.size() && !names[i].empty())
+            text += " — " + names[i];
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(player_combo_),
+                                       text.c_str());
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(player_combo_), active);
+}
+
+void App::update_prepare_info() {
+    std::ostringstream s;
+    s << "<b>" << base_name(log_path_) << "</b>";
+    if (!prepare_rule_.empty()) s << "\nПравило: " << prepare_rule_;
+    if (!prepare_date_.empty()) s << "\nДата: " << prepare_date_;
+    gtk_label_set_markup(GTK_LABEL(prepare_info_), s.str().c_str());
+}
+
+void App::open_log_file(const std::string &path) {
+    std::vector<std::string> names;
+    std::string rule, date;
+    if (!parse_log_json(path, &names, &rule, &date)) {
+        show_error("Это не похоже на лог tenhou.net/6 JSON.");
+        return;
+    }
+    log_path_ = path;
+    prepare_rule_ = rule;
+    prepare_date_ = date;
+    if (!names.empty()) update_player_names(names);
+    else update_player_names({});
+    add_recent(path);
+    show_prepare();
+}
+
+void App::open_report_file(const std::string &path) {
+    Report report;
+    std::string error;
+    if (!load_report(path, report, error)) {
+        show_error(error);
+        return;
+    }
+    log_path_ = path;
+    prepare_rule_.clear();
+    prepare_date_.clear();
+    last_report_ = report;
+    has_report_ = true;
+    report_view_->set_report(report);
+    add_recent(path);
+    show_report();
+}
+
+void App::open_any_file(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        show_error("Файл не найден: " + path);
+        return;
+    }
+    nlohmann::json j;
+    try {
+        in >> j;
+    } catch (const std::exception &) {
+        show_error("Не удалось разобрать JSON: " + base_name(path));
+        return;
+    }
+    if (j.is_object() && j.contains("review")) {
+        open_report_file(path);
+    } else {
+        open_log_file(path);
+    }
+}
+
+void App::add_recent(const std::string &path) {
+    std::string p = path;
+    recent_.erase(std::remove(recent_.begin(), recent_.end(), p), recent_.end());
+    recent_.insert(recent_.begin(), p);
+    if (recent_.size() > 8) recent_.resize(8);
+    rebuild_recent();
+    save_settings();
+}
+
+void App::rebuild_recent() {
+    if (!recent_box_) return;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(recent_box_));
+    for (GList *it = children; it; it = it->next)
+        gtk_widget_destroy(GTK_WIDGET(it->data));
+    g_list_free(children);
+
+    if (recent_.empty()) {
+        GtkWidget *l = gtk_label_new("Пока пусто.");
+        gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim");
+        gtk_label_set_xalign(GTK_LABEL(l), 0.0);
+        gtk_box_pack_start(GTK_BOX(recent_box_), l, FALSE, FALSE, 0);
+    } else {
+        for (const auto &p : recent_) {
+            GtkWidget *b = gtk_button_new_with_label(
+                ("•  " + base_name(p)).c_str());
+            gtk_style_context_add_class(gtk_widget_get_style_context(b),
+                                        "flat");
+            gtk_style_context_add_class(gtk_widget_get_style_context(b),
+                                        "recent-button");
+            gtk_widget_set_halign(b, GTK_ALIGN_START);
+            gtk_widget_set_tooltip_text(b, p.c_str());
+            g_object_set_data_full(G_OBJECT(b), "path", g_strdup(p.c_str()),
+                                   g_free);
+            g_signal_connect(b, "clicked", G_CALLBACK(on_recent_clicked), this);
+            gtk_box_pack_start(GTK_BOX(recent_box_), b, FALSE, FALSE, 0);
+        }
+    }
+    gtk_widget_show_all(recent_box_);
+}
+
+void App::choose_log() {
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Выберите лог (tenhou.net/6 JSON)", GTK_WINDOW(window_),
+        GTK_FILE_CHOOSER_ACTION_OPEN, "Отмена", GTK_RESPONSE_CANCEL, "Открыть",
+        GTK_RESPONSE_ACCEPT, nullptr);
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "JSON");
+    gtk_file_filter_add_pattern(filter, "*.json");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (fn) {
+            open_any_file(fn);
+            g_free(fn);
+        }
+    }
+    gtk_widget_destroy(dialog);
+}
+
+void App::choose_report() {
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Открыть JSON-отчёт mjai-reviewer", GTK_WINDOW(window_),
+        GTK_FILE_CHOOSER_ACTION_OPEN, "Отмена", GTK_RESPONSE_CANCEL, "Открыть",
+        GTK_RESPONSE_ACCEPT, nullptr);
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "JSON");
+    gtk_file_filter_add_pattern(filter, "*.json");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (fn) {
+            open_report_file(fn);
+            g_free(fn);
+        }
+    }
+    gtk_widget_destroy(dialog);
+}
+
+void App::show_error(const std::string &text) {
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(window_), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+        "%s", text.c_str());
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+}
+
+void App::start_progress_timer() {
+    progress_start_us_ = g_get_monotonic_time();
+    if (!progress_timer_)
+        progress_timer_ = g_timeout_add_seconds(1, on_progress_timer, this);
+    gtk_label_set_text(GTK_LABEL(progress_time_), "прошло 0:00");
+}
+
+void App::stop_progress_timer() {
+    if (progress_timer_) {
+        g_source_remove(progress_timer_);
+        progress_timer_ = 0;
+    }
+}
+
+gboolean App::on_progress_timer(gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self->running_) return G_SOURCE_REMOVE;
+    std::string t = "прошло " +
+                    format_elapsed(g_get_monotonic_time() -
+                                   self->progress_start_us_);
+    gtk_label_set_text(GTK_LABEL(self->progress_time_), t.c_str());
+    return G_SOURCE_CONTINUE;
+}
+
+void App::update_progress_line(const std::string &line) {
+    // "reviewing kyoku 0 honba 0 junme 5 (28.23%)"
+    int kyoku = -1, honba = 0, junme = 0;
+    double pct = -1;
+    if (std::sscanf(line.c_str(),
+                    "reviewing kyoku %d honba %d junme %d (%lf%%)", &kyoku,
+                    &honba, &junme, &pct) >= 4) {
+        if (pct >= 0) {
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress_bar_),
+                                          std::min(1.0, pct / 100.0));
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%.0f%%", pct);
+            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(progress_bar_), buf);
+        }
+        std::ostringstream s;
+        s << "Разбор " << kyoku_name(kyoku);
+        if (honba > 0) s << " · " << honba << " хонба";
+        s << " · ход " << junme;
+        if (pct >= 0) s << " · " << (int)pct << "%";
+        gtk_label_set_text(GTK_LABEL(progress_stage_), s.str().c_str());
+    } else {
+        gtk_label_set_text(GTK_LABEL(progress_stage_), line.c_str());
+    }
+}
+
+void App::set_running(bool running) {
+    running_ = running;
+    gtk_widget_set_sensitive(start_button_, !running);
+    gtk_widget_set_sensitive(cancel_button_, running);
+    if (running) {
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(progress_bar_));
+        start_progress_timer();
+    } else {
+        stop_progress_timer();
+    }
+}
+
+void App::start_review() {
+    if (running_) return;
+    canceled_ = false;
+
+    if (!exists(log_path_)) {
+        show_error("Сначала выберите JSON-файл лога.");
+        return;
+    }
+    std::string reviewer = trimmed(gtk_entry_get_text(GTK_ENTRY(reviewer_entry_)));
+    std::string akochan = trimmed(gtk_entry_get_text(GTK_ENTRY(akochan_entry_)));
+    std::string tactics = trimmed(gtk_entry_get_text(GTK_ENTRY(tactics_entry_)));
+    if (!exists(reviewer)) {
+        show_error("Не найден mjai-reviewer. Проверьте путь в настройках.");
+        return;
+    }
+    if (!exists(akochan + "/" + exe_name("system"))) {
+        show_error("В каталоге akochan не найден system.exe.");
+        return;
+    }
+    if (!exists(tactics)) {
+        show_error("Не найден tactics.json.");
+        return;
+    }
+
+    int player = gtk_combo_box_get_active(GTK_COMBO_BOX(player_combo_));
+    if (player < 0 || player > 3) player = 0;
+    std::string kyoku = trimmed(gtk_entry_get_text(GTK_ENTRY(kyoku_entry_)));
+    int threads = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads_spin_));
+    save_settings();
+
+    std::string cache_dir = std::string(g_get_user_cache_dir()) + "/mahjong-reviewer";
+    g_mkdir_with_parents(cache_dir.c_str(), 0700);
+    char name[64];
+    g_snprintf(name, sizeof(name), "report-%lld.json",
+               (long long)(g_get_real_time() / 1000));
+    out_path_ = cache_dir + "/" + name;
+
+    std::vector<std::string> args;
+    args.push_back(reviewer);
+    args.push_back("-e");
+    args.push_back("akochan");
+    args.push_back("-i");
+    args.push_back(log_path_);
+    args.push_back("-a");
+    args.push_back(std::to_string(player));
+    args.push_back("--akochan-dir");
+    args.push_back(akochan);
+    args.push_back("--akochan-tactics");
+    args.push_back(tactics);
+    args.push_back("--json");
+    args.push_back("-o");
+    args.push_back(out_path_);
+    args.push_back("--no-open");
+    if (!kyoku.empty()) {
+        args.push_back("-k");
+        args.push_back(kyoku);
+    }
+    std::vector<const char *> argv;
+    for (const auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+
+    GError *err = nullptr;
+    GSubprocessLauncher *launcher =
+        g_subprocess_launcher_new((GSubprocessFlags)(
+            G_SUBPROCESS_FLAGS_STDERR_PIPE | G_SUBPROCESS_FLAGS_STDOUT_SILENCE));
+    g_subprocess_launcher_setenv(launcher, "OMP_NUM_THREADS",
+                                 std::to_string(threads).c_str(), TRUE);
+    proc_ = g_subprocess_launcher_spawnv(launcher, argv.data(), &err);
+    g_object_unref(launcher);
+    if (!proc_) {
+        std::string msg = err ? err->message : "не удалось запустить процесс";
+        if (err) g_error_free(err);
+        show_error(msg);
+        return;
+    }
+
+    log_tail_.clear();
+    if (progress_log_)
+        gtk_text_buffer_set_text(
+            gtk_text_view_get_buffer(GTK_TEXT_VIEW(progress_log_)), "", -1);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress_bar_), 0.0);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(progress_bar_), "0%");
+    gtk_label_set_text(GTK_LABEL(progress_title_),
+                       ("Разбор · " + base_name(log_path_)).c_str());
+    gtk_label_set_text(GTK_LABEL(progress_stage_), "Запуск akochan…");
+    show_progress();
+    set_running(true);
+
+    GInputStream *pipe = g_subprocess_get_stderr_pipe(proc_);
+    stderr_stream_ = g_data_input_stream_new(pipe);
+    g_data_input_stream_set_newline_type(stderr_stream_,
+                                         G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    g_data_input_stream_read_line_async(stderr_stream_, G_PRIORITY_DEFAULT,
+                                        nullptr, on_stderr_line, this);
+    g_subprocess_wait_async(proc_, nullptr, on_proc_wait, this);
+}
+
+void App::cancel_review() {
+    if (!proc_) return;
+    canceled_ = true;
+    gtk_label_set_text(GTK_LABEL(progress_stage_), "Останавливаю…");
+    g_subprocess_force_exit(proc_);
+}
+
+void App::on_stderr_line(GObject *source, GAsyncResult *res, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GDataInputStream *stream = G_DATA_INPUT_STREAM(source);
+    GError *err = nullptr;
+    gchar *line =
+        g_data_input_stream_read_line_finish_utf8(stream, res, nullptr, &err);
+    if (err) g_error_free(err);
+    if (!line) return;
+
+    std::string raw = line;
+    g_free(line);
+    std::string text = nice_progress(raw);
+    if (!text.empty()) {
+        self->log_tail_.push_back(text);
+        if (self->log_tail_.size() > 400)
+            self->log_tail_.erase(self->log_tail_.begin());
+        self->update_progress_line(text);
+        if (self->progress_log_) {
+            GtkTextBuffer *buf = gtk_text_view_get_buffer(
+                GTK_TEXT_VIEW(self->progress_log_));
+            GtkTextIter end;
+            gtk_text_buffer_get_end_iter(buf, &end);
+            gtk_text_buffer_insert(buf, &end, (text + "\n").c_str(), -1);
+            gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(self->progress_log_), &end,
+                                         0.0, FALSE, 0.0, 0.0);
+        }
+    }
+    g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
+                                        on_stderr_line, self);
+}
+
+void App::on_proc_wait(GObject *source, GAsyncResult *res, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GError *err = nullptr;
+    g_subprocess_wait_finish(G_SUBPROCESS(source), res, &err);
+    std::string error;
+    if (err) {
+        error = err->message;
+        g_error_free(err);
+    }
+    bool success = self->proc_ && g_subprocess_get_successful(self->proc_);
+    self->finish_review(success, error);
+}
+
+std::string App::tail_log() const {
+    std::string out;
+    size_t start = log_tail_.size() > 12 ? log_tail_.size() - 12 : 0;
+    for (size_t i = start; i < log_tail_.size(); i++) {
+        out += log_tail_[i];
+        out += "\n";
+    }
+    return out;
+}
+
+void App::finish_review(bool success, const std::string &error) {
+    if (stderr_stream_) {
+        g_object_unref(stderr_stream_);
+        stderr_stream_ = nullptr;
+    }
+    if (proc_) {
+        g_object_unref(proc_);
+        proc_ = nullptr;
+    }
+    set_running(false);
+
+    if (canceled_) {
+        gtk_label_set_text(GTK_LABEL(progress_stage_), "Разбор отменён.");
+        show_prepare();
+        return;
+    }
+    if (!success) {
+        std::string msg = "Движок завершился с ошибкой.";
+        std::string tail = tail_log();
+        if (!tail.empty()) msg += "\n\n" + tail;
+        if (!error.empty()) msg += "\n" + error;
+        show_error(msg);
+        show_prepare();
+        return;
+    }
+
+    Report report;
+    std::string parse_error;
+    if (!load_report(out_path_, report, parse_error)) {
+        show_error(parse_error);
+        show_prepare();
+        return;
+    }
+    report_view_->set_report(report);
+    last_report_ = report;
+    has_report_ = true;
+    add_recent(out_path_);
+    show_report();
+}
+
+void App::set_log_path(const std::string &path) {
+    open_log_file(path);
+}
+
+void App::set_player(int player) {
+    if (player < 0 || player > 3) player = 0;
+    gtk_combo_box_set_active(GTK_COMBO_BOX(player_combo_), player);
+}
+
+void App::set_kyoku_filter(const std::string &filter) {
+    gtk_entry_set_text(GTK_ENTRY(kyoku_entry_), filter.c_str());
+}
+
+void App::queue_auto_start() {
+    g_idle_add_full(
+        G_PRIORITY_DEFAULT,
+        [](gpointer p) -> gboolean {
+            static_cast<App *>(p)->start_review();
+            return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+}
+
+void App::show_home() { show_start(); }
+
+void App::show_report_file(const std::string &path) { open_report_file(path); }
+
+void App::on_choose_log(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->choose_log();
+}
+void App::on_open_report(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->choose_report();
+}
+void App::on_start(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->start_review();
+}
+void App::on_cancel(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->cancel_review();
+}
+void App::on_settings(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->open_settings_dialog();
+}
+void App::on_back(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (self->running_) {
+        self->show_error("Сначала отмените разбор.");
+        return;
+    }
+    self->show_start();
+}
+void App::on_recent_clicked(GtkButton *b, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    const char *path = (const char *)g_object_get_data(G_OBJECT(b), "path");
+    if (path) self->open_any_file(path);
+}
+void App::on_browse_reviewer(GtkButton *, gpointer) {}
+void App::on_browse_akochan(GtkButton *, gpointer) {}
+void App::on_browse_tactics(GtkButton *, gpointer) {}
+
+gboolean App::on_key_press(GtkWidget *, GdkEventKey *event, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    bool ctrl = (event->state & GDK_CONTROL_MASK) != 0;
+    if (ctrl && (event->keyval == GDK_KEY_o || event->keyval == GDK_KEY_O)) {
+        self->choose_log();
+        return TRUE;
+    }
+    if (ctrl && event->keyval == GDK_KEY_comma) {
+        self->open_settings_dialog();
+        return TRUE;
+    }
+    if (event->keyval == GDK_KEY_F5) {
+        if (!self->running_) self->start_review();
+        return TRUE;
+    }
+    if (event->keyval == GDK_KEY_Escape) {
+        if (self->running_)
+            self->cancel_review();
+        else
+            self->show_start();
+        return TRUE;
+    }
+    if (self->stack_ &&
+        std::string(gtk_stack_get_visible_child_name(GTK_STACK(self->stack_))) ==
+            "report") {
+        if (event->keyval == GDK_KEY_Left) {
+            self->report_view_->prev_kyoku();
+            return TRUE;
+        }
+        if (event->keyval == GDK_KEY_Right) {
+            self->report_view_->next_kyoku();
+            return TRUE;
+        }
+        if (event->keyval == GDK_KEY_n || event->keyval == GDK_KEY_N) {
+            self->report_view_->next_error();
+            return TRUE;
+        }
+        if (event->keyval == GDK_KEY_p || event->keyval == GDK_KEY_P) {
+            self->report_view_->prev_error();
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+void App::on_drag_data(GtkWidget *, GdkDragContext *, gint, gint,
+                       GtkSelectionData *data, guint, guint, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    gchar **uris = gtk_selection_data_get_uris(data);
+    if (!uris) return;
+    for (int i = 0; uris[i]; i++) {
+        gchar *path = g_filename_from_uri(uris[i], nullptr, nullptr);
+        if (path) {
+            self->open_any_file(path);
+            g_free(path);
+            break;
+        }
+    }
+    g_strfreev(uris);
+}

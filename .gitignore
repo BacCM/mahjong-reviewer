@@ -1,0 +1,24 @@
+# Build outputs
+/dist/
+/downloads/
+/gui/build/
+
+# Engine build artifacts
+/third_party/mjai-reviewer/target/
+/third_party/akochan/obj/
+/third_party/akochan/ai_src/obj/
+/third_party/akochan/share/obj/
+/third_party/akochan/*.o
+/third_party/akochan/*.d
+/third_party/akochan/ai_src/*.o
+/third_party/akochan/ai_src/*.d
+/third_party/akochan/share/*.o
+/third_party/akochan/share/*.d
+/third_party/akochan/system.exe
+/third_party/akochan/ai.dll
+/third_party/akochan/libai.*
+/third_party/akochan/*.dll
+
+# Misc
+*.log
+*.tmp
