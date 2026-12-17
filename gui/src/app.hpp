@@ -36,9 +36,13 @@ private:
 
     void choose_log();
     void choose_report();
-    void open_log_file(const std::string &path);
+    void open_log_file(const std::string &path, int forced_player = -1,
+                       const std::string &note = "",
+                       const std::string &recent_path = "");
     void open_report_file(const std::string &path);
     void open_any_file(const std::string &path);
+    void handle_html_file(const std::string &path);
+    void handle_mjai_file(const std::string &path);
     void add_recent(const std::string &path);
     void rebuild_recent();
 
@@ -46,6 +50,7 @@ private:
     bool parse_log_json(const std::string &path, std::vector<std::string> *names,
                         std::string *rule, std::string *date) const;
     void update_player_names(const std::vector<std::string> &names);
+    void select_player_by_name();
 
     void start_review();
     void cancel_review();
@@ -89,6 +94,7 @@ private:
     GtkWidget *prepare_page_ = nullptr;
     GtkWidget *prepare_info_ = nullptr;
     GtkWidget *player_combo_ = nullptr;
+    GtkWidget *player_hint_ = nullptr;
     GtkWidget *kyoku_entry_ = nullptr;
     GtkWidget *start_button_ = nullptr;
 
@@ -120,6 +126,10 @@ private:
     int win_height_ = 740;
     std::string log_path_;
     std::string out_path_;
+    std::string display_name_;
+    std::string player_name_;
+    std::string source_note_;
+    std::vector<std::string> current_names_;
     std::string prepare_rule_;
     std::string prepare_date_;
     std::vector<std::string> recent_;

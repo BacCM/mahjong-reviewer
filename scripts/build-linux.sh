@@ -20,4 +20,8 @@ cd "$ROOT/gui"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
+echo "== mr-import =="
+cd "$ROOT/tools/mr-import"
+cargo build --release
+
 echo "OK: $ROOT/gui/build/mahjong-reviewer-gtk"

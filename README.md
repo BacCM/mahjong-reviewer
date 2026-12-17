@@ -7,16 +7,15 @@
 
 ## Что уже работает
 
+- Импорт `tenhou.net/6` JSON.
+- **Импорт HTML-отчётов** mjai-reviewer: из встроенного iframe tenhou.net/5
+  извлекается полный лог, раздачи объединяются, игрок берётся из `tw`.
+- Автоопределение места игрока по нику из настроек.
 - Два экрана: старт (drop-зона, недавние файлы) и рабочая область.
-- Перетаскивание JSON-лога или готового отчёта в окно.
-- Экран подготовки: игрок по нику, фильтр раздач, правила и дата из лога.
-- Прогресс-бар по данным akochan: процент, раздача, ход, прошедшее время.
-- Отчёт: фильтр `Все / Ошибки`, переход по ошибкам, счётчики в списке раздач.
-- Компактные карточки: топ-3 варианта + фактический ход, остальные по кнопке.
-- Колонки `Ход / Риск / EV / ΔEV` с пояснениями.
-- Настоящие **плитки-картинки** (37 PNG-ассетов, рисуются из SVG).
-- Горячие клавиши, запоминание размера окна и недавних файлов.
-- Кнопка «Открыть отчёт…» для ранее сохранённого JSON.
+- Перетаскивание JSON/HTML, экран подготовки, прогресс-бар, фильтр ошибок.
+- Компактные карточки: топ-3 варианта + фактический ход.
+- Настоящие плитки-картинки (37 PNG-ассетов).
+- Горячие клавиши и запоминание размера окна.
 - Всё офлайн, без браузера и webview.
 
 ## Быстрый запуск (Windows)
@@ -34,9 +33,9 @@ run-gui.bat
 bash scripts/package-windows.sh
 ```
 
-Собирает `dist/` (~162 МБ): exe, все DLL GTK, `mjai-reviewer`, `akochan` с
-`params`, PNG-плитки, схемы GSettings и gdk-pixbuf. Запуск: `dist\run.bat` —
-`PATH` и установленный MSYS2 не нужны.
+Собирает `dist/` (~164 МБ): exe, все DLL GTK, `mjai-reviewer`, `mr-import`,
+`akochan` с `params`, PNG-плитки, схемы GSettings и gdk-pixbuf. Запуск:
+`dist\run.bat` — `PATH` и установленный MSYS2 не нужны.
 
 Либо вручную:
 
@@ -66,17 +65,45 @@ gui\build\mahjong-reviewer-gtk.exe
 
 ## Входной формат
 
-Приложение принимает только готовый **tenhou.net/6 JSON** — тот же формат,
-что у логов Tenhou и у конвертеров вроде tensoul/userscript-выгрузок.
+Приложение принимает:
+
+- **tenhou.net/6 JSON** — напрямую;
+- **HTML-отчёт mjai-reviewer** — из встроенного `iframe` tenhou.net/5
+  извлекается лог через `mr-import from-html` (игрок определяется по `tw`);
+- **MJAI `.jsonl`** — только если рядом лежит парный `<имя>.tenhou.json`;
+  иначе конвертация не выполняется, чтобы не терять яку/фу/хан.
+
 Добыча логов выполняется отдельно, вне приложения.
 
-1. Подготовьте JSON-файл лога.
-2. Перетащите его в окно, нажмите «Открыть лог JSON…» или передайте `--log FILE`.
-3. Выберите игрока: 0 — Восток в E1, 1 — справа, 2 — напротив, 3 — слева.
-4. «Разобрать».
+1. Перетащите файл в окно, нажмите «Открыть лог JSON…» или передайте `--log FILE`.
+2. Проверьте игрока (или задайте свой ник в настройках).
+3. «Разобрать».
+
+## Настройка ника
+
+В «Настройках» есть поле **Ваш ник в игре**. При открытии лога место игрока
+определяется по имени: пробелы обрезаются, регистр не важен, сравнение Unicode.
+Если ник не найден — приложение подскажет и оставит выбор вручную.
+Для HTML-отчётов место берётся из `tw`, потому что имена в отчёте могут быть
+анонимизированы.
 
 Если файл не похож на tenhou.net/6 (`log` + `rule`/`ver`), имя игрока не
 подставится, а разбор завершится ошибкой движка.
+
+## Импорт HTML-отчётов
+
+В отчёте mjai-reviewer на каждую раздачу есть iframe
+`https://tenhou.net/5/?tw=N#json=...`. CLI собирает их в один tenhou-лог:
+
+```bash
+mr-import info report.html
+mr-import from-html report.html -o log.tenhou.json
+```
+
+`info` печатает JSON с типом, числом раздач, именами и `player_id` (из `tw`).
+GUI делает это автоматически при открытии `.html`.
+
+Если отчёт сохранён с `--without-log-viewer`, iframe нет — импорт невозможен.
 
 ## Сборка
 
@@ -109,6 +136,14 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
+Импорт HTML:
+
+```bash
+bash scripts/build-mr-import.sh
+```
+
+`tools/mr-import/target/release/mr-import.exe` — CLI для `info` и `from-html`.
+
 ### Linux
 
 ```bash
@@ -117,6 +152,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libboost-all-dev
 cd third_party/mjai-reviewer && cargo build --release
 cd ../akochan && make -f Makefile_Linux          # в ai_src и в корне
 cd ../../gui && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+cd ../tools/mr-import && cargo build --release
 ```
 
 ## Настройки
@@ -150,8 +186,10 @@ third_party/akochan         # движок (C++), upstream + правки под
 gui/src                     # GTK-приложение
 gui/assets/tiles            # SVG + PNG плитки (37 ассетов)
 gui/third_party/nlohmann    # JSON-парсер (header-only)
+tools/mr-import             # CLI: info / from-html (извлечение лога из HTML)
 scripts/build-akochan.sh    # сборка движка (Windows/MinGW)
 scripts/build-linux.sh      # сборка под Linux
+scripts/build-mr-import.sh  # сборка mr-import
 scripts/package-windows.sh  # переносимый dist/
 scripts/rasterize-tiles.sh  # SVG → PNG для плиток
 run-gui.bat                 # запуск на Windows

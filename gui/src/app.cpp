@@ -163,6 +163,93 @@ std::string settings_path() {
     return dir + "/settings.ini";
 }
 
+std::string default_mr_import() {
+    std::string env = env_or("MR_IMPORT");
+    if (!env.empty()) return env;
+    std::string d = exe_dir();
+    std::vector<std::string> c;
+    for (const std::string &base : {d, d + "/..", d + "/../.."}) {
+        c.push_back(base + "/" + exe_name("mr-import"));
+        c.push_back(base + "/tools/mr-import/target/release/" +
+                    exe_name("mr-import"));
+    }
+    c.push_back("D:/fun_files/mahjong/application/tools/mr-import/target/"
+                "release/" +
+                exe_name("mr-import"));
+    return pick_path(c);
+}
+
+bool run_capture(const std::vector<std::string> &args, std::string &out,
+                 std::string &err) {
+    std::vector<char *> argv;
+    for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+    gchar *stdout_buf = nullptr;
+    gchar *stderr_buf = nullptr;
+    gint status = 0;
+    GError *error = nullptr;
+    bool ok = g_spawn_sync(nullptr, argv.data(), nullptr, (GSpawnFlags)0, nullptr,
+                           nullptr, &stdout_buf, &stderr_buf, &status, &error);
+    if (stdout_buf) {
+        out = stdout_buf;
+        g_free(stdout_buf);
+    }
+    if (stderr_buf) {
+        err = stderr_buf;
+        g_free(stderr_buf);
+    }
+    if (!ok) {
+        if (error) {
+            err = error->message;
+            g_error_free(error);
+        }
+        return false;
+    }
+    if (!g_spawn_check_wait_status(status, &error)) {
+        if (error) {
+            err = error->message;
+            g_error_free(error);
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string read_text_file(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "";
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+bool looks_like_html(const std::string &path) {
+    std::string ext;
+    auto dot = path.find_last_of('.');
+    if (dot != std::string::npos) {
+        ext = path.substr(dot);
+        for (char &c : ext)
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    if (ext == ".html" || ext == ".htm") return true;
+    std::string head = read_text_file(path).substr(0, 512);
+    std::string lower = head;
+    for (char &c : lower)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return lower.find("<!doctype html") != std::string::npos ||
+           lower.find("<html") != std::string::npos;
+}
+
+bool same_nick(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty()) return false;
+    gchar *fa = g_utf8_casefold(a.c_str(), -1);
+    gchar *fb = g_utf8_casefold(b.c_str(), -1);
+    bool same = fa && fb && std::strcmp(fa, fb) == 0;
+    g_free(fa);
+    g_free(fb);
+    return same;
+}
+
 std::string trimmed(const std::string &s) {
     size_t a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return "";
@@ -373,6 +460,13 @@ void App::build_prepare_page() {
     gtk_grid_attach(GTK_GRID(grid), start_button_, 2, 0, 1, 2);
 
     gtk_box_pack_start(GTK_BOX(prepare_page_), grid, FALSE, FALSE, 0);
+
+    player_hint_ = gtk_label_new("");
+    gtk_style_context_add_class(gtk_widget_get_style_context(player_hint_),
+                                "note");
+    gtk_label_set_xalign(GTK_LABEL(player_hint_), 0.0);
+    gtk_box_pack_start(GTK_BOX(prepare_page_), player_hint_, FALSE, FALSE, 0);
+
     gtk_stack_add_named(GTK_STACK(stack_), prepare_page_, "prepare");
 }
 
@@ -492,6 +586,11 @@ void App::load_settings() {
         if (large_tiles_check_)
             gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large_tiles_check_),
                                          large_tiles_);
+        v = g_key_file_get_string(kf, "options", "player_name", nullptr);
+        if (v) {
+            player_name_ = trimmed(v);
+            g_free(v);
+        }
         win_width_ = g_key_file_get_integer(kf, "window", "width", nullptr);
         win_height_ = g_key_file_get_integer(kf, "window", "height", nullptr);
         if (win_width_ < 600) win_width_ = 1180;
@@ -526,6 +625,7 @@ void App::save_settings() {
                                gtk_spin_button_get_value_as_int(
                                    GTK_SPIN_BUTTON(threads_spin_)));
     g_key_file_set_boolean(kf, "options", "large_tiles", large_tiles_);
+    g_key_file_set_string(kf, "options", "player_name", player_name_.c_str());
     g_key_file_set_integer(kf, "window", "width", win_width_);
     g_key_file_set_integer(kf, "window", "height", win_height_);
     for (size_t i = 0; i < recent_.size() && i < 8; i++) {
@@ -591,7 +691,17 @@ void App::open_settings_dialog() {
 
     GtkWidget *large = gtk_check_button_new_with_label("Крупные плитки");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large), large_tiles_);
-    gtk_grid_attach(GTK_GRID(grid), large, 1, 4, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), large, 1, 5, 2, 1);
+
+    GtkWidget *nl = gtk_label_new("Ваш ник в игре:");
+    gtk_label_set_xalign(GTK_LABEL(nl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), nl, 0, 4, 1, 1);
+    GtkWidget *nick = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(nick),
+                                   "как в логе; место определится само");
+    gtk_entry_set_text(GTK_ENTRY(nick), player_name_.c_str());
+    gtk_widget_set_hexpand(nick, TRUE);
+    gtk_grid_attach(GTK_GRID(grid), nick, 1, 4, 2, 1);
 
     gtk_widget_show_all(dialog);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
@@ -606,6 +716,8 @@ void App::open_settings_dialog() {
             gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads)));
         large_tiles_ = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(large));
         tile_set_large(large_tiles_);
+        player_name_ = trimmed(gtk_entry_get_text(GTK_ENTRY(nick)));
+        select_player_by_name();
         if (has_report_) report_view_->set_report(last_report_);
         save_settings();
     }
@@ -619,31 +731,32 @@ void App::show_start() {
 
 void App::show_prepare() {
     update_prepare_info();
+    std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "prepare");
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, TRUE);
     gtk_label_set_text(GTK_LABEL(top_title_),
-                       base_name(log_path_).empty()
-                           ? "Подготовка"
-                           : ("Подготовка · " + base_name(log_path_)).c_str());
+                       shown.empty() ? "Подготовка"
+                                     : ("Подготовка · " + shown).c_str());
 }
 
 void App::show_progress() {
+    std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "progress");
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, FALSE);
     gtk_label_set_text(GTK_LABEL(top_title_),
-                       ("Разбор · " + base_name(log_path_)).c_str());
+                       ("Разбор · " + shown).c_str());
 }
 
 void App::show_report() {
+    std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "report");
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, TRUE);
     gtk_label_set_text(GTK_LABEL(top_title_),
-                       base_name(log_path_).empty()
-                           ? "Отчёт"
-                           : ("Отчёт · " + base_name(log_path_)).c_str());
+                       shown.empty() ? "Отчёт"
+                                     : ("Отчёт · " + shown).c_str());
 }
 
 bool App::parse_log_json(const std::string &path,
@@ -683,8 +796,21 @@ bool App::parse_log_json(const std::string &path,
 }
 
 void App::update_player_names(const std::vector<std::string> &names) {
+    current_names_ = names;
     int active = gtk_combo_box_get_active(GTK_COMBO_BOX(player_combo_));
     if (active < 0 || active > 3) active = 0;
+
+    int matched = -1;
+    if (!player_name_.empty()) {
+        for (int i = 0; i < (int)names.size() && i < 4; i++) {
+            if (same_nick(trimmed(player_name_), trimmed(names[i]))) {
+                matched = i;
+                break;
+            }
+        }
+    }
+    if (matched >= 0) active = matched;
+
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(player_combo_));
     for (int i = 0; i < 4; i++) {
         std::string text = std::to_string(i);
@@ -694,17 +820,39 @@ void App::update_player_names(const std::vector<std::string> &names) {
                                        text.c_str());
     }
     gtk_combo_box_set_active(GTK_COMBO_BOX(player_combo_), active);
+
+    if (player_hint_) {
+        std::string hint;
+        if (names.empty() || (names.size() == 1 && names[0].empty())) {
+            hint = "В логе нет имён — выберите место вручную.";
+        } else if (matched >= 0) {
+            hint = "Игрок определён по нику: " + std::to_string(matched) +
+                   " — " + names[matched];
+        } else if (!player_name_.empty()) {
+            hint = "Ник «" + player_name_ +
+                   "» не найден в логе — выберите место вручную.";
+        } else {
+            hint = "Выберите место игрока (0 — Восток в E1).";
+        }
+        gtk_label_set_text(GTK_LABEL(player_hint_), hint.c_str());
+    }
 }
+
+void App::select_player_by_name() { update_player_names(current_names_); }
 
 void App::update_prepare_info() {
     std::ostringstream s;
-    s << "<b>" << base_name(log_path_) << "</b>";
+    s << "<b>" << (display_name_.empty() ? base_name(log_path_) : display_name_)
+      << "</b>";
+    if (!source_note_.empty()) s << "\nИсточник: " << source_note_;
     if (!prepare_rule_.empty()) s << "\nПравило: " << prepare_rule_;
     if (!prepare_date_.empty()) s << "\nДата: " << prepare_date_;
     gtk_label_set_markup(GTK_LABEL(prepare_info_), s.str().c_str());
 }
 
-void App::open_log_file(const std::string &path) {
+void App::open_log_file(const std::string &path, int forced_player,
+                        const std::string &note,
+                        const std::string &recent_path) {
     std::vector<std::string> names;
     std::string rule, date;
     if (!parse_log_json(path, &names, &rule, &date)) {
@@ -712,11 +860,24 @@ void App::open_log_file(const std::string &path) {
         return;
     }
     log_path_ = path;
+    display_name_ = base_name((recent_path.empty() || recent_path == "-")
+                                  ? path
+                                  : recent_path);
     prepare_rule_ = rule;
     prepare_date_ = date;
-    if (!names.empty()) update_player_names(names);
-    else update_player_names({});
-    add_recent(path);
+    source_note_ = note;
+    update_player_names(names);
+    if (forced_player >= 0 && forced_player <= 3) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(player_combo_), forced_player);
+        if (player_hint_)
+            gtk_label_set_text(
+                GTK_LABEL(player_hint_),
+                ("Игрок определён из источника: место " +
+                 std::to_string(forced_player))
+                    .c_str());
+    }
+    if (recent_path != "-") add_recent(recent_path.empty() ? path : recent_path);
+    else rebuild_recent();
     show_prepare();
 }
 
@@ -728,6 +889,7 @@ void App::open_report_file(const std::string &path) {
         return;
     }
     log_path_ = path;
+    display_name_ = base_name(path);
     prepare_rule_.clear();
     prepare_date_.clear();
     last_report_ = report;
@@ -737,15 +899,103 @@ void App::open_report_file(const std::string &path) {
     show_report();
 }
 
+void App::handle_html_file(const std::string &path) {
+    std::string cli = default_mr_import();
+    if (!exists(cli)) {
+        show_error(
+            "Не найден mr-import.exe. Соберите tools/mr-import или укажите "
+            "MR_IMPORT.");
+        return;
+    }
+    std::string out, err;
+    if (!run_capture({cli, "info", path}, out, err)) {
+        show_error("mr-import info: " + (err.empty() ? out : err));
+        return;
+    }
+    nlohmann::json info;
+    try {
+        info = nlohmann::json::parse(out);
+    } catch (const std::exception &e) {
+        show_error(std::string("mr-import info: некорректный ответ: ") + e.what());
+        return;
+    }
+    if (info.value("kind", "") != "html") {
+        show_error("Файл не похож на HTML-отчёт mjai-reviewer.");
+        return;
+    }
+    if (info.value("frames", 0) == 0) {
+        show_error(
+            "В HTML нет встроенного лога tenhou.net/5 (отчёт без log viewer). "
+            "Импорт невозможен.");
+        return;
+    }
+
+    std::string cache_dir = std::string(g_get_user_cache_dir()) +
+                            "/mahjong-reviewer/logs";
+    g_mkdir_with_parents(cache_dir.c_str(), 0700);
+    char name[64];
+    g_snprintf(name, sizeof(name), "html-%lld.tenhou.json",
+               (long long)(g_get_real_time() / 1000));
+    std::string converted = cache_dir + "/" + name;
+
+    out.clear();
+    err.clear();
+    if (!run_capture({cli, "from-html", path, "-o", converted}, out, err)) {
+        show_error("mr-import from-html: " + (err.empty() ? out : err));
+        return;
+    }
+    int player = info.value("player_id", -1);
+    open_log_file(converted, player, "HTML → tenhou.net/6", path);
+}
+
+void App::handle_mjai_file(const std::string &path) {
+    std::string cli = default_mr_import();
+    if (!exists(cli)) {
+        show_error("Не найден mr-import.exe для разбора MJAI-лога.");
+        return;
+    }
+    std::string out, err;
+    if (!run_capture({cli, "info", path}, out, err)) {
+        show_error("mr-import info: " + (err.empty() ? out : err));
+        return;
+    }
+    nlohmann::json info;
+    try {
+        info = nlohmann::json::parse(out);
+    } catch (const std::exception &e) {
+        show_error(std::string("mr-import info: некорректный ответ: ") + e.what());
+        return;
+    }
+    std::string paired = info.value("paired_tenhou", "");
+    if (paired.empty() || !exists(paired)) {
+        show_error(
+            "Рядом с MJAI-логом нет парного .tenhou.json. Конвертация MJAI не "
+            "поддерживается, чтобы не терять яку/фу/хан. Положите рядом "
+            "tenhou-лог.");
+        return;
+    }
+    open_log_file(paired, -1, "MJAI → парный tenhou.net/6", path);
+}
+
 void App::open_any_file(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        show_error("Файл не найден: " + path);
+    if (looks_like_html(path)) {
+        handle_html_file(path);
+        return;
+    }
+    std::string text = read_text_file(path);
+    if (text.empty()) {
+        show_error("Не удалось прочитать файл: " + path);
+        return;
+    }
+    std::string first_line = text.substr(0, text.find('\n'));
+    if (first_line.find("\"type\"") != std::string::npos &&
+        first_line.find("start_game") != std::string::npos) {
+        handle_mjai_file(path);
         return;
     }
     nlohmann::json j;
     try {
-        in >> j;
+        j = nlohmann::json::parse(text);
     } catch (const std::exception &) {
         show_error("Не удалось разобрать JSON: " + base_name(path));
         return;
@@ -986,8 +1236,9 @@ void App::start_review() {
             gtk_text_view_get_buffer(GTK_TEXT_VIEW(progress_log_)), "", -1);
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress_bar_), 0.0);
     gtk_progress_bar_set_text(GTK_PROGRESS_BAR(progress_bar_), "0%");
+    std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_label_set_text(GTK_LABEL(progress_title_),
-                       ("Разбор · " + base_name(log_path_)).c_str());
+                       ("Разбор · " + shown).c_str());
     gtk_label_set_text(GTK_LABEL(progress_stage_), "Запуск akochan…");
     show_progress();
     set_running(true);
@@ -1103,7 +1354,7 @@ void App::finish_review(bool success, const std::string &error) {
 }
 
 void App::set_log_path(const std::string &path) {
-    open_log_file(path);
+    open_any_file(path);
 }
 
 void App::set_player(int player) {
