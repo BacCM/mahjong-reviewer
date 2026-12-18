@@ -1047,8 +1047,8 @@ void App::batch_refresh_progress() {
         std::string st = status ? status : "";
         g_free(status);
         if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
-        sum += pct / 100.0;
+        if (pct > 1000) pct = 1000;
+        sum += pct / 1000.0;
         if (st == "готово" || st == "в кэше" || st == "ошибка" ||
             st == "нужен игрок")
             finished++;
@@ -1227,13 +1227,17 @@ void App::batch_stop() {
 void App::on_batch_progress_cell(GtkTreeViewColumn *, GtkCellRenderer *renderer,
                                  GtkTreeModel *model, GtkTreeIter *iter,
                                  gpointer) {
-    gint value = 0;
-    gtk_tree_model_get(model, iter, 1, &value, -1);
-    if (value < 0) value = 0;
-    if (value > 100) value = 100;
-    char buf[16];
-    g_snprintf(buf, sizeof(buf), "%d%%", value);
-    g_object_set(renderer, "value", value, "text", buf, nullptr);
+    gint tenths = 0;
+    gtk_tree_model_get(model, iter, 1, &tenths, -1);
+    if (tenths < 0) tenths = 0;
+    if (tenths > 1000) tenths = 1000;
+    double pct = tenths / 10.0;
+    char buf[24];
+    if (tenths % 10 == 0)
+        g_snprintf(buf, sizeof(buf), "%d%%", tenths / 10);
+    else
+        g_snprintf(buf, sizeof(buf), "%.1f%%", pct);
+    g_object_set(renderer, "value", (int)(pct + 0.5), "text", buf, nullptr);
 }
 
 void App::on_batch_stdout(GObject *source, GAsyncResult *res,
@@ -1258,9 +1262,9 @@ void App::on_batch_stdout(GObject *source, GAsyncResult *res,
     std::string event = ev.value("event", "");
     if (event == "progress") {
         std::string file = ev.value("file", "");
-        int pct = (int)std::lround(ev.value("percent", 0.0));
+        int pct = (int)std::lround(ev.value("percent", 0.0) * 10.0);
         if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
+        if (pct > 1000) pct = 1000;
         std::string stage = ev.value("stage", "");
         std::string display;
         if (stage == "preparing") {
@@ -1303,12 +1307,12 @@ void App::on_batch_stdout(GObject *source, GAsyncResult *res,
         int pct = -1;
         if (status == "cached") {
             display = "в кэше";
-            pct = 100;
+            pct = 1000;
         } else if (status == "reviewing") {
             display = "разбирается";
         } else if (status == "reviewed") {
             display = "готово";
-            pct = 100;
+            pct = 1000;
         } else if (status == "needs_player") {
             display = "нужен игрок";
             pct = 0;
