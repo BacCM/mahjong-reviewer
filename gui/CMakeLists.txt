@@ -24,4 +24,10 @@ target_compile_options(mahjong-reviewer-gtk PRIVATE ${GTK3_CFLAGS_OTHER} -O2)
 
 if (WIN32)
     target_link_options(mahjong-reviewer-gtk PRIVATE -static-libgcc -static-libstdc++)
+    enable_language(RC)
+    set(APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.ico")
+    configure_file(src/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES
+        OBJECT_DEPENDS "${APP_ICON}")
+    target_sources(mahjong-reviewer-gtk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 endif()

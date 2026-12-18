@@ -49,6 +49,8 @@ private:
     void update_prepare_info();
     bool parse_log_json(const std::string &path, std::vector<std::string> *names,
                         std::string *rule, std::string *date) const;
+    bool expand_kyoku_filter(const std::string &path, const std::string &filter,
+                             std::string &expanded, std::string &error) const;
     void update_player_names(const std::vector<std::string> &names);
     void select_player_by_name();
 

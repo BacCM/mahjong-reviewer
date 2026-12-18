@@ -14,6 +14,8 @@ mkdir -p "$BIN"
 cp "$ROOT/gui/build/mahjong-reviewer-gtk.exe" "$BIN/"
 cp "$ROOT/third_party/mjai-reviewer/target/release/mjai-reviewer.exe" "$BIN/"
 cp "$ROOT/third_party/mjai-reviewer/tactics.json" "$BIN/"
+cp "$ROOT/gui/assets/icon.png" "$BIN/"
+cp "$ROOT/gui/assets/app.ico" "$BIN/"
 if [ -f "$ROOT/tools/mr-import/target/release/mr-import.exe" ]; then
     cp "$ROOT/tools/mr-import/target/release/mr-import.exe" "$BIN/"
 fi

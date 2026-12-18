@@ -361,7 +361,7 @@ void App::build_start_page() {
     gtk_box_pack_start(GTK_BOX(start_page_), title, FALSE, FALSE, 0);
 
     GtkWidget *sub = gtk_label_new(
-        "akochan · офлайн · tenhou.net/6 JSON");
+        "akochan · офлайн · JSON / MJAI / HTML");
     gtk_style_context_add_class(gtk_widget_get_style_context(sub), "subtitle");
     gtk_label_set_xalign(GTK_LABEL(sub), 0.0);
     gtk_box_pack_start(GTK_BOX(start_page_), sub, FALSE, FALSE, 0);
@@ -371,13 +371,13 @@ void App::build_start_page() {
     gtk_box_pack_start(GTK_BOX(start_page_), drop, FALSE, FALSE, 0);
 
     drop_label_ = gtk_label_new(
-        "Перетащите сюда JSON-лог или готовый отчёт");
+        "Перетащите сюда JSON-лог, MJAI или HTML-отчёт");
     gtk_label_set_xalign(GTK_LABEL(drop_label_), 0.5);
     gtk_box_pack_start(GTK_BOX(drop), drop_label_, FALSE, FALSE, 0);
 
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(buttons, GTK_ALIGN_CENTER);
-    GtkWidget *open_log = gtk_button_new_with_label("Открыть лог JSON…");
+    GtkWidget *open_log = gtk_button_new_with_label("Открыть лог / HTML…");
     GtkWidget *open_rep = gtk_button_new_with_label("Открыть отчёт…");
     g_signal_connect(open_log, "clicked", G_CALLBACK(on_choose_log), this);
     g_signal_connect(open_rep, "clicked", G_CALLBACK(on_open_report), this);
@@ -395,8 +395,8 @@ void App::build_start_page() {
     gtk_box_pack_start(GTK_BOX(start_page_), recent_box_, FALSE, FALSE, 0);
 
     GtkWidget *note = gtk_label_new(
-        "Принимается tenhou.net/6 JSON: log + rule/ver. "
-        "Игрок и правила определяются из файла.");
+        "Принимается tenhou.net/6 JSON; MJAI — только с парным tenhou; "
+        "HTML-отчёты mjai-reviewer с встроенным логом.");
     gtk_label_set_line_wrap(GTK_LABEL(note), TRUE);
     gtk_label_set_xalign(GTK_LABEL(note), 0.0);
     gtk_style_context_add_class(gtk_widget_get_style_context(note), "note");
@@ -448,8 +448,9 @@ void App::build_prepare_page() {
     gtk_label_set_xalign(GTK_LABEL(kl), 0.0);
     gtk_grid_attach(GTK_GRID(grid), kl, 0, 1, 1, 1);
     kyoku_entry_ = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(kyoku_entry_),
-                                   "пусто = все; например E1,E2.1");
+    gtk_entry_set_placeholder_text(
+        GTK_ENTRY(kyoku_entry_),
+        "пусто = все; E2 = все хонба; E2.1 = конкретная");
     gtk_widget_set_size_request(kyoku_entry_, 260, -1);
     gtk_grid_attach(GTK_GRID(grid), kyoku_entry_, 1, 1, 1, 1);
 
@@ -795,6 +796,154 @@ bool App::parse_log_json(const std::string &path,
     return true;
 }
 
+bool App::expand_kyoku_filter(const std::string &path,
+                              const std::string &filter, std::string &expanded,
+                              std::string &error) const {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "Не удалось открыть лог для проверки фильтра.";
+        return false;
+    }
+    nlohmann::json j;
+    try {
+        in >> j;
+    } catch (const std::exception &) {
+        error = "Не удалось разобрать tenhou-лог для проверки фильтра.";
+        return false;
+    }
+    if (!j.is_object() || !j.contains("log") || !j["log"].is_array()) {
+        error = "В логе нет массива раздач.";
+        return false;
+    }
+
+    std::vector<std::vector<int>> honbas(16);
+    for (const auto &k : j["log"]) {
+        if (!k.is_array() || k.empty() || !k[0].is_array() ||
+            k[0].size() < 2)
+            continue;
+        if (!k[0][0].is_number() || !k[0][1].is_number()) continue;
+        int kyoku = k[0][0].get<int>();
+        int honba = k[0][1].get<int>();
+        if (kyoku < 0 || kyoku >= 16) continue;
+        if (std::find(honbas[kyoku].begin(), honbas[kyoku].end(), honba) ==
+            honbas[kyoku].end())
+            honbas[kyoku].push_back(honba);
+    }
+    for (auto &v : honbas) std::sort(v.begin(), v.end());
+
+    auto label = [](int kyoku, int honba) {
+        return kyoku_name(kyoku) +
+               (honba > 0 ? "." + std::to_string(honba) : "");
+    };
+    std::vector<std::string> available;
+    for (int i = 0; i < 16; i++)
+        for (int h : honbas[i]) available.push_back(label(i, h));
+    if (available.empty()) {
+        error = "В логе нет раздач.";
+        return false;
+    }
+    auto available_text = [&]() {
+        std::string s;
+        for (size_t i = 0; i < available.size(); i++) {
+            if (i) s += ", ";
+            s += available[i];
+        }
+        return s;
+    };
+
+    std::vector<std::string> out;
+    auto push_unique = [&](const std::string &s) {
+        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+    };
+
+    std::stringstream ss(filter);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        token = trimmed(token);
+        if (token.empty()) continue;
+        char bz = token[0];
+        if (bz >= 'a' && bz <= 'z') bz = (char)(bz - 'a' + 'A');
+        int offset = -1;
+        if (bz == 'E') offset = 0;
+        else if (bz == 'S') offset = 4;
+        else if (bz == 'W') offset = 8;
+        else if (bz == 'N') offset = 12;
+        if (offset < 0) {
+            error = "Неверный фильтр «" + token +
+                    "»: ожидается E1..E4, S1..S4 и т.д.";
+            return false;
+        }
+        size_t pos = 1;
+        if (pos >= token.size() || token[pos] < '1' || token[pos] > '9') {
+            error = "Неверный фильтр «" + token + "»: нет номера раздачи.";
+            return false;
+        }
+        int num = 0;
+        while (pos < token.size() && token[pos] >= '0' && token[pos] <= '9') {
+            num = num * 10 + (token[pos] - '0');
+            pos++;
+        }
+        if (num < 1 || num > 4) {
+            error = "Неверный фильтр «" + token +
+                    "»: номер раздачи должен быть 1..4.";
+            return false;
+        }
+        int kyoku = offset + num - 1;
+        bool has_honba = false;
+        int honba = 0;
+        if (pos < token.size() && token[pos] == '.') {
+            has_honba = true;
+            pos++;
+            if (pos >= token.size() || token[pos] < '0' || token[pos] > '9') {
+                error = "Неверный фильтр «" + token + "»: нет номера хонба.";
+                return false;
+            }
+            honba = 0;
+            while (pos < token.size() && token[pos] >= '0' &&
+                   token[pos] <= '9') {
+                honba = honba * 10 + (token[pos] - '0');
+                pos++;
+            }
+        }
+        if (pos != token.size()) {
+            error = "Неверный фильтр «" + token + "».";
+            return false;
+        }
+        if (honbas[kyoku].empty()) {
+            error = "В логе нет раздачи " + kyoku_name(kyoku) +
+                    ". Есть: " + available_text() + ".";
+            return false;
+        }
+        if (has_honba) {
+            if (std::find(honbas[kyoku].begin(), honbas[kyoku].end(), honba) ==
+                honbas[kyoku].end()) {
+                std::string have;
+                for (int h : honbas[kyoku]) {
+                    if (!have.empty()) have += ", ";
+                    have += label(kyoku, h);
+                }
+                error = "В логе нет " + label(kyoku, honba) + ". Есть: " +
+                        have + ".";
+                return false;
+            }
+            push_unique(label(kyoku, honba));
+        } else {
+            for (int h : honbas[kyoku]) push_unique(label(kyoku, h));
+        }
+    }
+
+    if (out.empty()) {
+        error = "Пустой фильтр раздач.";
+        return false;
+    }
+    expanded.clear();
+    for (size_t i = 0; i < out.size(); i++) {
+        if (i) expanded += ",";
+        expanded += out[i];
+    }
+    return true;
+}
+
 void App::update_player_names(const std::vector<std::string> &names) {
     current_names_ = names;
     int active = gtk_combo_box_get_active(GTK_COMBO_BOX(player_combo_));
@@ -869,12 +1018,20 @@ void App::open_log_file(const std::string &path, int forced_player,
     update_player_names(names);
     if (forced_player >= 0 && forced_player <= 3) {
         gtk_combo_box_set_active(GTK_COMBO_BOX(player_combo_), forced_player);
-        if (player_hint_)
-            gtk_label_set_text(
-                GTK_LABEL(player_hint_),
-                ("Игрок определён из источника: место " +
-                 std::to_string(forced_player))
-                    .c_str());
+        if (player_hint_) {
+            std::string hint;
+            if (note.rfind("HTML", 0) == 0) {
+                hint = "Имена в HTML-отчёте анонимные; место определено из tw: " +
+                       std::to_string(forced_player);
+                if (forced_player < (int)names.size() &&
+                    !names[forced_player].empty())
+                    hint += " — " + names[forced_player];
+            } else {
+                hint = "Игрок определён из источника: место " +
+                       std::to_string(forced_player);
+            }
+            gtk_label_set_text(GTK_LABEL(player_hint_), hint.c_str());
+        }
     }
     if (recent_path != "-") add_recent(recent_path.empty() ? path : recent_path);
     else rebuild_recent();
@@ -1049,13 +1206,35 @@ void App::rebuild_recent() {
 
 void App::choose_log() {
     GtkWidget *dialog = gtk_file_chooser_dialog_new(
-        "Выберите лог (tenhou.net/6 JSON)", GTK_WINDOW(window_),
+        "Выберите лог tenhou.net/6, MJAI или HTML-отчёт", GTK_WINDOW(window_),
         GTK_FILE_CHOOSER_ACTION_OPEN, "Отмена", GTK_RESPONSE_CANCEL, "Открыть",
         GTK_RESPONSE_ACCEPT, nullptr);
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "JSON");
-    gtk_file_filter_add_pattern(filter, "*.json");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+
+    GtkFileFilter *supported = gtk_file_filter_new();
+    gtk_file_filter_set_name(supported, "Логи и отчёты");
+    gtk_file_filter_add_pattern(supported, "*.json");
+    gtk_file_filter_add_pattern(supported, "*.jsonl");
+    gtk_file_filter_add_pattern(supported, "*.html");
+    gtk_file_filter_add_pattern(supported, "*.htm");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), supported);
+
+    GtkFileFilter *json = gtk_file_filter_new();
+    gtk_file_filter_set_name(json, "JSON / MJAI");
+    gtk_file_filter_add_pattern(json, "*.json");
+    gtk_file_filter_add_pattern(json, "*.jsonl");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), json);
+
+    GtkFileFilter *html = gtk_file_filter_new();
+    gtk_file_filter_set_name(html, "HTML-отчёты");
+    gtk_file_filter_add_pattern(html, "*.html");
+    gtk_file_filter_add_pattern(html, "*.htm");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), html);
+
+    GtkFileFilter *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(all, "Все файлы");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all);
+
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         if (fn) {
@@ -1075,6 +1254,10 @@ void App::choose_report() {
     gtk_file_filter_set_name(filter, "JSON");
     gtk_file_filter_add_pattern(filter, "*.json");
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+    GtkFileFilter *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(all, "Все файлы");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         if (fn) {
@@ -1181,6 +1364,14 @@ void App::start_review() {
     int player = gtk_combo_box_get_active(GTK_COMBO_BOX(player_combo_));
     if (player < 0 || player > 3) player = 0;
     std::string kyoku = trimmed(gtk_entry_get_text(GTK_ENTRY(kyoku_entry_)));
+    if (!kyoku.empty()) {
+        std::string expanded, filter_error;
+        if (!expand_kyoku_filter(log_path_, kyoku, expanded, filter_error)) {
+            show_error(filter_error);
+            return;
+        }
+        kyoku = expanded;
+    }
     int threads = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads_spin_));
     save_settings();
 
