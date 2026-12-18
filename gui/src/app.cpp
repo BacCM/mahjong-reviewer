@@ -32,6 +32,81 @@ std::string batch_kyoku_label(int kyoku) {
     return std::string(1, winds[round]) + std::to_string(kyoku % 4 + 1);
 }
 
+// Turns tenhou/Mahjong Soul rule codes into readable Russian text while
+// keeping the original string untouched in the library.
+std::string localize_rule(const std::string &rule) {
+    if (rule.empty()) return rule;
+    struct Token {
+        const char *key;
+        const char *value;
+    };
+    static const Token tokens[] = {
+        {"王座の間", "Тронный зал"},
+        {"王座之間", "Тронный зал"},
+        {"玉の間", "Нефритовый зал"},
+        {"玉之間", "Нефритовый зал"},
+        {"金の間", "Золотой зал"},
+        {"金之間", "Золотой зал"},
+        {"銀の間", "Серебряный зал"},
+        {"銀之間", "Серебряный зал"},
+        {"銅の間", "Бронзовый зал"},
+        {"銅之間", "Бронзовый зал"},
+        {"東風", "тонпу"},
+        {"東", "тонпу"},
+        {"南", "ханчан"},
+        {"喰", "куитань"},
+        {"赤", "ака-дора"},
+        {"速", "быстрая"},
+        {"三", "санма"},
+        {"般", "Обычный зал"},
+        {"上", "Верхний зал"},
+        {"特", "Особый зал"},
+        {"鳳", "Зал Феникса"},
+    };
+    std::vector<std::string> parts;
+    size_t i = 0;
+    bool matched_any = false;
+    while (i < rule.size()) {
+        bool matched = false;
+        for (const auto &t : tokens) {
+            size_t len = std::strlen(t.key);
+            if (rule.compare(i, len, t.key) == 0) {
+                parts.emplace_back(t.value);
+                i += len;
+                matched = true;
+                matched_any = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        // Keep unknown fragments (e.g. custom room names) as-is.
+        size_t start = i;
+        while (i < rule.size()) {
+            bool known = false;
+            for (const auto &t : tokens) {
+                if (rule.compare(i, std::strlen(t.key), t.key) == 0) {
+                    known = true;
+                    break;
+                }
+            }
+            if (known) break;
+            // advance one UTF-8 code point
+            unsigned char c = (unsigned char)rule[i];
+            size_t step = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+            i += std::min(step, rule.size() - i);
+        }
+        parts.emplace_back(rule.substr(start, i - start));
+    }
+    if (!matched_any) return rule;
+    std::string out;
+    for (const auto &p : parts) {
+        if (p.empty()) continue;
+        if (!out.empty()) out += " · ";
+        out += p;
+    }
+    return out.empty() ? rule : out;
+}
+
 #ifndef G_OS_WIN32
 void kill_process_tree(pid_t pid) {
     if (pid <= 0) return;
@@ -669,14 +744,16 @@ void App::build_stats_page() {
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_summary_, FALSE, FALSE, 0);
 
     stats_chart_ = gtk_drawing_area_new();
-    gtk_widget_set_size_request(stats_chart_, -1, 180);
+    gtk_widget_set_size_request(stats_chart_, -1, 200);
     g_signal_connect(stats_chart_, "draw", G_CALLBACK(on_stats_draw), this);
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_chart_, FALSE, FALSE, 0);
 
-    stats_store_ = gtk_list_store_new(6, G_TYPE_STRING, G_TYPE_STRING,
+    stats_store_ = gtk_list_store_new(7, G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
-                                      G_TYPE_STRING, G_TYPE_STRING);
+                                      G_TYPE_STRING, G_TYPE_STRING,
+                                      G_TYPE_STRING);
     stats_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(stats_store_));
+    gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(stats_view_), 6);
     const char *titles[] = {"Дата", "Правило", "Рейтинг", "Match%", "Ошибки",
                             "EV loss"};
     for (int i = 0; i < 6; i++) {
@@ -1418,7 +1495,7 @@ bool App::maybe_use_cache(int player, const std::string &filter,
         << " · Решений: " << sm.value("total", 0)
         << " · Ошибок: " << sm.value("disagree", 0);
     std::string rule = j.value("rule", "");
-    if (!rule.empty()) sec << "\nПравило: " << rule;
+    if (!rule.empty()) sec << "\nПравило: " << localize_rule(rule);
     std::string played = j.value("played_at", "");
     if (!played.empty()) sec << " · " << played;
 
@@ -1517,10 +1594,13 @@ void App::load_stats() {    std::string cli = default_mr_batch();
         std::string match = std::to_string((int)sm.value("match_pct", 0.0));
         std::string errors = std::to_string((int)sm.value("disagree", 0));
         std::string ev = std::to_string(sm.value("ev_loss_total", 0.0));
+        std::string raw_rule = g.value("rule", "");
+        std::string rule = localize_rule(raw_rule);
         gtk_list_store_set(stats_store_, &it, 0,
                            g.value("played_at", "").c_str(), 1,
-                           g.value("rule", "").c_str(), 2, rating.c_str(), 3,
-                           match.c_str(), 4, errors.c_str(), 5, ev.c_str(), -1);
+                           rule.c_str(), 2, rating.c_str(), 3,
+                           match.c_str(), 4, errors.c_str(), 5, ev.c_str(), 6,
+                           raw_rule.c_str(), -1);
     }
     stats_bars_.clear();
     for (const auto &k : j["by_kyoku"]) {
@@ -1539,42 +1619,68 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
     gtk_widget_get_allocation(widget, &alloc);
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
-    cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-    for (int i = 0; i <= 4; i++) {
-        double y = 10 + (alloc.height - 40) * i / 4.0;
-        cairo_move_to(cr, 40, y);
-        cairo_line_to(cr, alloc.width - 10, y);
-        cairo_stroke(cr);
-    }
-    if (self->stats_bars_.empty()) {
-        cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
-        cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
-                               CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 14);
-        cairo_move_to(cr, 40, alloc.height / 2.0);
-        cairo_show_text(cr, "Нет данных");
-        return FALSE;
-    }
-    int n = 16;
-    double left = 40, right = 10, bottom = 26, top = 10;
-    double w = (alloc.width - left - right) / n;
-    for (const auto &[kyoku, pct] : self->stats_bars_) {
-        if (kyoku < 0 || kyoku >= n) continue;
-        double h = (alloc.height - top - bottom) * (pct / 100.0);
-        double x = left + kyoku * w + 2;
-        double y = alloc.height - bottom - h;
-        cairo_set_source_rgb(cr, 0.13, 0.45, 0.75);
-        cairo_rectangle(cr, x, y, w - 4, h);
-        cairo_fill(cr);
-    }
-    cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+
+    const double left = 56, right = 14, top = 26, bottom = 28;
+    double plot_w = alloc.width - left - right;
+    double plot_h = alloc.height - top - bottom;
+    if (plot_w < 20 || plot_h < 20) return FALSE;
+
     cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 10);
+
+    // Y axis: fixed 0..100% scale with labels on every 20%.
+    for (int i = 0; i <= 5; i++) {
+        double value = i * 20.0;
+        double y = top + plot_h * (1.0 - value / 100.0);
+        cairo_set_source_rgb(cr, i == 0 ? 0.45 : 0.82,
+                             i == 0 ? 0.45 : 0.82, i == 0 ? 0.45 : 0.82);
+        cairo_move_to(cr, left, y);
+        cairo_line_to(cr, alloc.width - right, y);
+        cairo_stroke(cr);
+
+        char label[16];
+        g_snprintf(label, sizeof(label), "%d%%", (int)value);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, label, &ext);
+        cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+        cairo_move_to(cr, left - 8 - ext.width, y + 3);
+        cairo_show_text(cr, label);
+    }
+
+    cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+    cairo_move_to(cr, 4, top - 8);
+    cairo_show_text(cr, "Match, %");
+
+    if (self->stats_bars_.empty()) {
+        cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
+        cairo_set_font_size(cr, 14);
+        cairo_move_to(cr, left + plot_w / 2.0 - 34, top + plot_h / 2.0);
+        cairo_show_text(cr, "Нет данных");
+        return FALSE;
+    }
+
+    int n = 16;
+    double w = plot_w / n;
+    cairo_set_font_size(cr, 10);
+    for (const auto &[kyoku, pct] : self->stats_bars_) {
+        if (kyoku < 0 || kyoku >= n) continue;
+        double value = std::clamp(pct, 0.0, 100.0);
+        double h = plot_h * (value / 100.0);
+        double x = left + kyoku * w + 2;
+        double y = top + plot_h - h;
+        cairo_set_source_rgb(cr, 0.13, 0.45, 0.75);
+        cairo_rectangle(cr, x, y, std::max(1.0, w - 4), h);
+        cairo_fill(cr);
+    }
+
+    cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
     for (int i = 0; i < n; i++) {
         std::string label = kyoku_name(i);
-        double x = left + i * w + w / 2.0 - 8;
-        cairo_move_to(cr, x, alloc.height - 8);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, label.c_str(), &ext);
+        double x = left + i * w + w / 2.0 - ext.width / 2.0;
+        cairo_move_to(cr, x, alloc.height - 9);
         cairo_show_text(cr, label.c_str());
     }
     return FALSE;
@@ -1814,7 +1920,7 @@ void App::update_prepare_info() {
     s << "<b>" << (display_name_.empty() ? base_name(log_path_) : display_name_)
       << "</b>";
     if (!source_note_.empty()) s << "\nИсточник: " << source_note_;
-    if (!prepare_rule_.empty()) s << "\nПравило: " << prepare_rule_;
+    if (!prepare_rule_.empty()) s << "\nПравило: " << localize_rule(prepare_rule_);
     if (!prepare_date_.empty()) s << "\nДата: " << prepare_date_;
     gtk_label_set_markup(GTK_LABEL(prepare_info_), s.str().c_str());
 }
