@@ -260,6 +260,13 @@ fn run_capture(exe: &Path, args: &[&str]) -> Result<(String, String), String> {
     ))
 }
 
+fn content_hash(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    h.update(bytes);
+    Ok(format!("{:x}", h.finalize()))
+}
+
 fn prepare_source(
     path: &Path,
     import_tool: Option<&Path>,
@@ -279,17 +286,44 @@ fn prepare_source(
         }
         let logs_dir = lib.join("logs");
         fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
-        let converted = logs_dir.join(format!("html-{}.tenhou.json", now_secs()));
-        run_capture(
-            tool,
-            &[
-                "from-html",
-                &path.to_string_lossy(),
-                "-o",
-                &converted.to_string_lossy(),
-            ],
-        )?;
-        let log = read_json(&converted)?;
+        let hash = content_hash(path)?;
+        let converted = logs_dir.join(format!("html-{hash}.tenhou.json"));
+        let mut log = if converted.is_file() {
+            match read_json(&converted) {
+                Ok(v) if v.get("log").is_some() => v,
+                _ => {
+                    let _ = fs::remove_file(&converted);
+                    Value::Null
+                }
+            }
+        } else {
+            Value::Null
+        };
+        if log.is_null() {
+            let tmp = tmp_path(&converted);
+            let res = run_capture(
+                tool,
+                &[
+                    "from-html",
+                    &path.to_string_lossy(),
+                    "-o",
+                    &tmp.to_string_lossy(),
+                ],
+            );
+            if let Err(e) = res {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(&converted);
+            }
+            if let Err(e) = fs::rename(&tmp, &converted) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("{}: {e}", converted.display()));
+            }
+            log = read_json(&converted)?;
+        }
         let names = names_of(&log);
         let player_hint = info
             .get("player_id")
@@ -340,13 +374,7 @@ fn prepare_source(
 fn kyoku_count(log: &Value) -> usize {
     log.get("log")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|e| {
-                    e.get(0).and_then(|v| v.as_str()) == Some("start_kyoku")
-                })
-                .count()
-        })
+        .map(|arr| arr.len())
         .unwrap_or(0)
 }
 
@@ -670,6 +698,45 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     })
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn CloseHandle(handle: isize) -> i32;
+    fn GetLastError() -> u32;
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            // Access denied means the process exists but is protected.
+            return GetLastError() == 5;
+        }
+        CloseHandle(handle);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+fn lock_pid(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("pid=") {
+            return rest.trim().parse().ok();
+        }
+    }
+    None
+}
+
 fn acquire_lock(lib: &Path, key: &str, force: bool) -> Result<Option<LockGuard>, String> {
     let dir = lib.join("locks");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -695,7 +762,10 @@ fn acquire_lock(lib: &Path, key: &str, force: bool) -> Result<Option<LockGuard>,
                     .and_then(|t| t.elapsed().ok())
                     .map(|age| age > Duration::from_secs(3600))
                     .unwrap_or(false);
-                if stale {
+                let dead = lock_pid(&path)
+                    .map(|pid| !pid_alive(pid))
+                    .unwrap_or(false);
+                if stale || dead {
                     let _ = fs::remove_file(&path);
                     continue;
                 }
@@ -778,6 +848,7 @@ fn run_reviewer(
     let mut last_emit = Instant::now() - Duration::from_secs(10);
     let mut last_stage = String::new();
     let mut last_kyoku = (-1i64, -1i64);
+    let mut last_junme = -1i64;
     if let Some(se) = child.stderr.take() {
         for line in BufReader::new(se).lines().map_while(Result::ok) {
             let msg = line
@@ -798,22 +869,28 @@ fn run_reviewer(
             };
             let mut pct = pct;
             if stage == "reviewing" && kyoku_count > 0 {
-                let floor = (kyoku as f64 + honba as f64 * 0.05) / kyoku_count as f64
-                    * 95.0;
+                let per = 95.0 / kyoku_count as f64;
+                let within = (junme.clamp(0, 18) as f64 / 18.0) * per * 0.9;
+                let floor = (kyoku as f64).mul_add(per, within);
                 if floor > pct {
                     pct = floor.min(95.0);
                 }
             }
             let stage_changed = stage != last_stage;
             let kyoku_changed = (kyoku, honba) != last_kyoku;
+            let junme_changed = junme != last_junme;
             let due = last_emit.elapsed() >= Duration::from_millis(250);
-            let advance = pct - last_pct >= 1.0;
-            if !(stage_changed || kyoku_changed || (due && advance) || pct >= 100.0) {
+            let advance = pct - last_pct >= 0.1;
+            if !(stage_changed
+                || (due && (kyoku_changed || junme_changed || advance))
+                || pct >= 100.0)
+            {
                 continue;
             }
             last_stage = stage.clone();
             last_pct = pct;
             last_kyoku = (kyoku, honba);
+            last_junme = junme;
             last_emit = Instant::now();
             let active = current_active(&ctx.counters);
             if ctx.json_mode {
