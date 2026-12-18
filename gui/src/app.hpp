@@ -156,6 +156,7 @@ private:
     GtkWidget *stats_view_ = nullptr;
     GtkListStore *stats_store_ = nullptr;
     GtkWidget *stats_chart_ = nullptr;
+    double stats_match_avg_ = 0.0;
     int last_player_ = -1;
     std::string last_filter_;
     std::string last_tactics_;

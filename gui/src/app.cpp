@@ -1576,6 +1576,7 @@ void App::load_stats() {    std::string cli = default_mr_batch();
         return;
     }
     auto s = j["summary"];
+    stats_match_avg_ = s.value("match_pct", 0.0);
     std::ostringstream summary;
     summary << "<b>Игр:</b> " << s.value("games", 0)
             << " · <b>Решений:</b> " << s.value("decisions", 0)
@@ -1682,6 +1683,35 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         double x = left + i * w + w / 2.0 - ext.width / 2.0;
         cairo_move_to(cr, x, alloc.height - 9);
         cairo_show_text(cr, label.c_str());
+    }
+
+    double avg = std::clamp(self->stats_match_avg_, 0.0, 100.0);
+    if (avg > 0.0) {
+        double y = top + plot_h * (1.0 - avg / 100.0);
+        cairo_set_source_rgb(cr, 0.88, 0.45, 0.08);
+        double dashes[] = {6.0, 4.0};
+        cairo_set_dash(cr, dashes, 2, 0.0);
+        cairo_set_line_width(cr, 1.6);
+        cairo_move_to(cr, left, y);
+        cairo_line_to(cr, alloc.width - right, y);
+        cairo_stroke(cr);
+        cairo_set_dash(cr, nullptr, 0, 0.0);
+        cairo_set_line_width(cr, 1.0);
+
+        char label[48];
+        g_snprintf(label, sizeof(label), "Среднее %.1f%%", avg);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, label, &ext);
+        double tx = alloc.width - right - ext.width - 6;
+        double ty = y - 5;
+        if (ty < top + 8) ty = y + ext.height + 3;
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+        cairo_rectangle(cr, tx - 3, ty - ext.height - 1, ext.width + 6,
+                        ext.height + 4);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.72, 0.33, 0.04);
+        cairo_move_to(cr, tx, ty);
+        cairo_show_text(cr, label);
     }
     return FALSE;
 }
