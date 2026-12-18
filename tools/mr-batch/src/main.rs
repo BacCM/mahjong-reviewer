@@ -1,11 +1,14 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const KEY_VERSION: &str = "mr-batch-v1";
 
@@ -177,12 +180,65 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[derive(Clone)]
 struct Source {
     log_path: PathBuf,
     names: Vec<String>,
     player_hint: Option<u8>,
     source_kind: String,
     display_path: PathBuf,
+}
+
+struct Task {
+    path: PathBuf,
+    source: Source,
+    player: u8,
+    key: String,
+    name: String,
+    kyoku_count: usize,
+    aliases: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct Counters {
+    done: usize,
+    cached: usize,
+    errors: usize,
+    needs: usize,
+    active: usize,
+}
+
+struct Ctx {
+    lib: PathBuf,
+    reviewer: PathBuf,
+    akochan: PathBuf,
+    tactics: PathBuf,
+    filter: String,
+    threads: u32,
+    json_mode: bool,
+    force: bool,
+    total: usize,
+    counters: Arc<Mutex<Counters>>,
+}
+
+struct LockGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct ActiveGuard(Arc<Mutex<Counters>>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.0.lock() {
+            c.active = c.active.saturating_sub(1);
+        }
+    }
 }
 
 fn run_capture(exe: &Path, args: &[&str]) -> Result<(String, String), String> {
@@ -281,8 +337,20 @@ fn prepare_source(
     })
 }
 
-fn names_of(log: &Value) -> Vec<String> {
-    log.get("name")
+fn kyoku_count(log: &Value) -> usize {
+    log.get("log")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|e| {
+                    e.get(0).and_then(|v| v.as_str()) == Some("start_kyoku")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn names_of(log: &Value) -> Vec<String> {    log.get("name")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
@@ -508,6 +576,9 @@ fn ev_stats(e: &Value, actual: &(String, String)) -> (f64, f64, f64) {
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
@@ -544,7 +615,7 @@ fn save_game(lib: &Path, key: &str, game: &mut Value, report: &Path) -> Result<(
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{key}.json"));
     let text = serde_json::to_string_pretty(game).map_err(|e| e.to_string())?;
-    fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    write_atomic(&path, text.as_bytes())
 }
 
 fn report_of_game(lib: &Path, key: &str) -> Option<PathBuf> {
@@ -559,9 +630,382 @@ fn report_of_game(lib: &Path, key: &str) -> Option<PathBuf> {
 
 fn emit(json_mode: bool, v: Value) {
     if json_mode {
-        println!("{}", serde_json::to_string(&v).unwrap_or_default());
+        let _guard = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = writeln!(lock, "{}", serde_json::to_string(&v).unwrap_or_default());
+        let _ = lock.flush();
     } else if let Some(s) = v.get("message").and_then(|x| x.as_str()) {
         println!("{s}");
+    }
+}
+
+static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = format!(
+        ".{}.tmp-{}-{nanos}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        std::process::id()
+    );
+    path.with_file_name(name)
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = tmp_path(path);
+    fs::write(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn acquire_lock(lib: &Path, key: &str, force: bool) -> Result<Option<LockGuard>, String> {
+    let dir = lib.join("locks");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{key}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return Ok(Some(LockGuard { path }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !force && report_of_game(lib, key).is_some() {
+                    return Ok(None);
+                }
+                let stale = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age > Duration::from_secs(3600))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() > deadline {
+                    return Err("ожидание блокировки разбора истекло".into());
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+/// Parses a reviewer stderr message into (stage, percent, kyoku, honba, junme).
+fn parse_progress(msg: &str) -> Option<(String, f64, i64, i64, i64)> {
+    if msg.contains("reviewing kyoku") {
+        let toks: Vec<&str> = msg.split_whitespace().collect();
+        let mut kyoku = 0;
+        let mut honba = 0;
+        let mut junme = 0;
+        let mut pct = 0.0;
+        let mut i = 0;
+        while i < toks.len() {
+            match toks[i] {
+                "kyoku" if i + 1 < toks.len() => {
+                    kyoku = toks[i + 1].parse().unwrap_or(0);
+                    i += 2;
+                }
+                "honba" if i + 1 < toks.len() => {
+                    honba = toks[i + 1].parse().unwrap_or(0);
+                    i += 2;
+                }
+                "junme" if i + 1 < toks.len() => {
+                    junme = toks[i + 1].parse().unwrap_or(0);
+                    i += 2;
+                }
+                t if t.starts_with('(') => {
+                    pct = t
+                        .trim_start_matches('(')
+                        .trim_end_matches('%')
+                        .trim_end_matches(')')
+                        .parse()
+                        .unwrap_or(0.0);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        return Some(("reviewing".into(), pct, kyoku, honba, junme));
+    }
+    if msg.contains("converting to mjai events") {
+        return Some(("preparing".into(), 1.0, 0, 0, 0));
+    }
+    if msg.contains("writing output") {
+        return Some(("writing".into(), 99.0, 0, 0, 0));
+    }
+    if msg.trim() == "complete" || msg.ends_with("\tcomplete") {
+        return Some(("complete".into(), 100.0, 0, 0, 0));
+    }
+    None
+}
+
+fn current_active(counters: &Arc<Mutex<Counters>>) -> usize {
+    counters
+        .lock()
+        .map(|c| c.active)
+        .unwrap_or(0)
+}
+
+fn run_reviewer(
+    cmd: &mut Command,
+    file: &Path,
+    kyoku_count: usize,
+    ctx: &Ctx,
+) -> Result<Vec<String>, String> {
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("reviewer: {e}"))?;
+    let mut tail: VecDeque<String> = VecDeque::new();
+    let mut last_pct = -1.0f64;
+    let mut last_emit = Instant::now() - Duration::from_secs(10);
+    let mut last_stage = String::new();
+    let mut last_kyoku = (-1i64, -1i64);
+    if let Some(se) = child.stderr.take() {
+        for line in BufReader::new(se).lines().map_while(Result::ok) {
+            let msg = line
+                .split_once('\t')
+                .map(|(_, m)| m)
+                .unwrap_or(line.as_str())
+                .trim()
+                .to_string();
+            if msg.is_empty() {
+                continue;
+            }
+            tail.push_back(msg.clone());
+            if tail.len() > 20 {
+                tail.pop_front();
+            }
+            let Some((stage, pct, kyoku, honba, junme)) = parse_progress(&msg) else {
+                continue;
+            };
+            let mut pct = pct;
+            if stage == "reviewing" && kyoku_count > 0 {
+                let floor = (kyoku as f64 + honba as f64 * 0.05) / kyoku_count as f64
+                    * 95.0;
+                if floor > pct {
+                    pct = floor.min(95.0);
+                }
+            }
+            let stage_changed = stage != last_stage;
+            let kyoku_changed = (kyoku, honba) != last_kyoku;
+            let due = last_emit.elapsed() >= Duration::from_millis(250);
+            let advance = pct - last_pct >= 1.0;
+            if !(stage_changed || kyoku_changed || (due && advance) || pct >= 100.0) {
+                continue;
+            }
+            last_stage = stage.clone();
+            last_pct = pct;
+            last_kyoku = (kyoku, honba);
+            last_emit = Instant::now();
+            let active = current_active(&ctx.counters);
+            if ctx.json_mode {
+                emit(
+                    true,
+                    json!({
+                        "event":"progress","file":file.to_string_lossy(),
+                        "percent":round1(pct),"stage":stage,
+                        "kyoku":kyoku,"honba":honba,"junme":junme,
+                        "active":active
+                    }),
+                );
+            } else {
+                println!(
+                    "[{}/{}] {} {:.0}% {}",
+                    active,
+                    ctx.total,
+                    file.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                    pct,
+                    stage
+                );
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("reviewer: {e}"))?;
+    if !status.success() {
+        let text = tail
+            .iter()
+            .rev()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(if text.is_empty() {
+            "reviewer завершился с ошибкой".to_string()
+        } else {
+            format!("reviewer завершился с ошибкой: {text}")
+        });
+    }
+    Ok(tail.into_iter().collect())
+}
+
+fn bump(counters: &Arc<Mutex<Counters>>, done: bool, cached: bool, errors: bool) {
+    if let Ok(mut c) = counters.lock() {
+        if done {
+            c.done += 1;
+        }
+        if cached {
+            c.cached += 1;
+        }
+        if errors {
+            c.errors += 1;
+        }
+    }
+}
+
+fn emit_error(_ctx: &Ctx, task: &Task, err: &str, counters: &Arc<Mutex<Counters>>) {
+    emit(
+        _ctx.json_mode,
+        json!({"event":"file","file":task.path.to_string_lossy(),"status":"error","error":err}),
+    );
+    bump(counters, false, false, true);
+    for alias in &task.aliases {
+        emit(
+            _ctx.json_mode,
+            json!({"event":"file","file":alias.to_string_lossy(),"status":"error","error":err}),
+        );
+        bump(counters, false, false, true);
+    }
+}
+
+fn process_task(task: &Task, ctx: &Ctx) {
+    {
+        if let Ok(mut c) = ctx.counters.lock() {
+            c.active += 1;
+        }
+    }
+    let _active = ActiveGuard(ctx.counters.clone());
+    let file = task.path.to_string_lossy().to_string();
+
+    let lock = match acquire_lock(&ctx.lib, &task.key, ctx.force) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(ctx, task, &e, &ctx.counters);
+            return;
+        }
+    };
+    let Some(_lock) = lock else {
+        let game = read_json(&ctx.lib.join("games").join(format!("{}.json", task.key)))
+            .unwrap_or(Value::Null);
+        let report_path = ctx.lib.join("reports").join(format!("{}.json", task.key));
+        emit(
+            ctx.json_mode,
+            json!({
+                "event":"file","file":file,"status":"cached","key":task.key,
+                "report":report_path.to_string_lossy(),"summary":game.get("summary")
+            }),
+        );
+        bump(&ctx.counters, true, true, false);
+        for alias in &task.aliases {
+            emit(
+                ctx.json_mode,
+                json!({
+                    "event":"file","file":alias.to_string_lossy(),"status":"cached",
+                    "key":task.key,"report":report_path.to_string_lossy(),
+                    "summary":game.get("summary")
+                }),
+            );
+            bump(&ctx.counters, true, true, false);
+        }
+        return;
+    };
+
+    let report_path = ctx.lib.join("reports").join(format!("{}.json", task.key));
+    let report_str = report_path.to_string_lossy().to_string();
+    let tmp_report = tmp_path(&report_path);
+    let log_str = task.source.log_path.to_string_lossy().to_string();
+    let mut cmd = Command::new(&ctx.reviewer);
+    cmd.args([
+        "-e",
+        "akochan",
+        "-i",
+        &log_str,
+        "-a",
+        &task.player.to_string(),
+        "--akochan-dir",
+        &ctx.akochan.to_string_lossy(),
+        "--json",
+        "-o",
+        &tmp_report.to_string_lossy(),
+        "--no-open",
+    ]);
+    cmd.args(["--akochan-tactics", &ctx.tactics.to_string_lossy()]);
+    if !ctx.filter.is_empty() {
+        cmd.args(["-k", &ctx.filter]);
+    }
+    cmd.env("OMP_NUM_THREADS", ctx.threads.to_string());
+    emit(
+        ctx.json_mode,
+        json!({
+            "event":"file","file":file,"status":"reviewing",
+            "player":task.player,"key":task.key
+        }),
+    );
+    if let Err(e) = run_reviewer(&mut cmd, &task.path, task.kyoku_count, ctx) {
+        let _ = fs::remove_file(&tmp_report);
+        emit_error(ctx, task, &e, &ctx.counters);
+        return;
+    }
+    let report = match read_json(&tmp_report) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_report);
+            emit_error(ctx, task, &e, &ctx.counters);
+            return;
+        }
+    };
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(&report_path);
+    }
+    if let Err(e) = fs::rename(&tmp_report, &report_path) {
+        let _ = fs::remove_file(&tmp_report);
+        emit_error(ctx, task, &format!("{}: {e}", report_path.display()), &ctx.counters);
+        return;
+    }
+    let mut game = extract_metrics(&report, task.player, &task.name, &task.source, &ctx.filter);
+    if let Err(e) = save_game(&ctx.lib, &task.key, &mut game, &report_path) {
+        emit_error(ctx, task, &e, &ctx.counters);
+        return;
+    }
+    emit(
+        ctx.json_mode,
+        json!({
+            "event":"file","file":file,"status":"reviewed","key":task.key,
+            "report":report_str,"summary":game.get("summary")
+        }),
+    );
+    bump(&ctx.counters, true, false, false);
+    for alias in &task.aliases {
+        emit(
+            ctx.json_mode,
+            json!({
+                "event":"file","file":alias.to_string_lossy(),"status":"cached",
+                "key":task.key,"report":report_str,"summary":game.get("summary")
+            }),
+        );
+        bump(&ctx.counters, true, true, false);
     }
 }
 
@@ -578,6 +1022,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     let mut tactics_arg: Option<String> = None;
     let mut import_arg: Option<String> = None;
     let mut threads = 1u32;
+    let mut jobs = 1usize;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -595,6 +1040,10 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             }
             "--threads" if i + 1 < args.len() => {
                 threads = args[i + 1].parse().unwrap_or(1);
+                i += 2;
+            }
+            "--jobs" | "-j" if i + 1 < args.len() => {
+                jobs = args[i + 1].parse().unwrap_or(1).max(1);
                 i += 2;
             }
             "--library" if i + 1 < args.len() => {
@@ -648,16 +1097,29 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     let tactics = find_tactics(tactics_arg.as_deref()).ok_or("tactics.json not found")?;
     let import = find_mr_import(import_arg.as_deref());
 
-    let mut done = 0;
-    let mut cached = 0;
-    let mut errors = 0;
-    let mut needs = 0;
+    let counters = Arc::new(Mutex::new(Counters::default()));
+    let ctx = Arc::new(Ctx {
+        lib: lib.clone(),
+        reviewer,
+        akochan,
+        tactics: tactics.clone(),
+        filter: filter.clone(),
+        threads,
+        json_mode,
+        force,
+        total: inputs.len(),
+        counters: counters.clone(),
+    });
+
+    // Stage 1: prepare sources, detect players and cache hits sequentially.
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
     for path in inputs {
         emit(json_mode, json!({"event":"start","file":path.to_string_lossy()}));
         let source = match prepare_source(&path, import.as_deref(), &lib) {
             Ok(s) => s,
             Err(e) => {
-                errors += 1;
+                bump(&counters, false, false, true);
                 emit(json_mode, json!({"event":"file","file":path.to_string_lossy(),"status":"error","error":e}));
                 continue;
             }
@@ -665,7 +1127,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
         let log = match log_value(&source.log_path) {
             Ok(v) => v,
             Err(e) => {
-                errors += 1;
+                bump(&counters, false, false, true);
                 emit(json_mode, json!({"event":"file","file":path.to_string_lossy(),"status":"error","error":e}));
                 continue;
             }
@@ -678,7 +1140,9 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             p = source.player_hint;
         }
         let Some(player) = p else {
-            needs += 1;
+            if let Ok(mut c) = counters.lock() {
+                c.needs += 1;
+            }
             emit(json_mode, json!({
                 "event":"file","file":path.to_string_lossy(),"status":"needs_player",
                 "names": source.names
@@ -689,8 +1153,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
         if !force {
             if let Some(report_path) = report_of_game(&lib, &key) {
                 let game = read_json(&lib.join("games").join(format!("{key}.json"))).unwrap_or(Value::Null);
-                cached += 1;
-                done += 1;
+                bump(&counters, true, true, false);
                 emit(json_mode, json!({
                     "event":"file","file":path.to_string_lossy(),"status":"cached",
                     "key":key,"report":report_path.to_string_lossy(),
@@ -699,60 +1162,51 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 continue;
             }
         }
-
-        let report_path = lib.join("reports").join(format!("{key}.json"));
-        let report_str = report_path.to_string_lossy().to_string();
-        let log_str = source.log_path.to_string_lossy().to_string();
-        let mut cmd = Command::new(&reviewer);
-        cmd.args([
-            "-e", "akochan", "-i", &log_str, "-a", &player.to_string(),
-            "--akochan-dir", &akochan.to_string_lossy(),
-            "--json", "-o", &report_str, "--no-open",
-        ]);
-        cmd.args(["--akochan-tactics", &tactics.to_string_lossy()]);        if !filter.is_empty() {
-            cmd.args(["-k", &filter]);
-        }
-        cmd.env("OMP_NUM_THREADS", threads.to_string());
-        cmd.stdout(Stdio::null());
-        cmd.stderr(if json_mode { Stdio::null() } else { Stdio::inherit() });
-        emit(json_mode, json!({
-            "event":"file","file":path.to_string_lossy(),"status":"reviewing",
-            "player":player,"key":key
-        }));
-        let status = cmd.status().map_err(|e| format!("reviewer: {e}"))?;
-        if !status.success() {
-            errors += 1;
-            emit(json_mode, json!({"event":"file","file":path.to_string_lossy(),"status":"error","error":"reviewer failed"}));
+        if let Some(&idx) = seen.get(&key) {
+            tasks[idx].aliases.push(path.clone());
             continue;
         }
-        let report = match read_json(&report_path) {
-            Ok(v) => v,
-            Err(e) => {
-                errors += 1;
-                emit(json_mode, json!({"event":"file","file":path.to_string_lossy(),"status":"error","error":e}));
-                continue;
-            }
-        };
         let name = if !nick.is_empty() {
             nick.clone()
         } else {
             source.names.get(player as usize).cloned().unwrap_or_default()
         };
-        let mut game = extract_metrics(&report, player, &name, &source, &filter);
-        if let Err(e) = save_game(&lib, &key, &mut game, &report_path) {
-            errors += 1;
-            emit(json_mode, json!({"event":"file","file":path.to_string_lossy(),"status":"error","error":e}));
-            continue;
-        }
-        done += 1;
-        emit(json_mode, json!({
-            "event":"file","file":path.to_string_lossy(),"status":"reviewed",
-            "key":key,"report":report_str,"summary":game.get("summary")
+        seen.insert(key.clone(), tasks.len());
+        tasks.push(Task {
+            path,
+            source,
+            player,
+            key,
+            name,
+            kyoku_count: kyoku_count(&log),
+            aliases: Vec::new(),
+        });
+    }
+
+    // Stage 2: parallel workers.
+    let workers = jobs.min(tasks.len()).max(1);
+    let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let q = queue.clone();
+        let c = ctx.clone();
+        handles.push(thread::spawn(move || loop {
+            let task = {
+                let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
+                q.pop_front()
+            };
+            let Some(task) = task else { break };
+            process_task(&task, &c);
         }));
     }
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let c = counters.lock().unwrap_or_else(|e| e.into_inner());
     emit(json_mode, json!({
-        "event":"summary","done":done,"cached":cached,
-        "errors":errors,"needs_player":needs
+        "event":"summary","done":c.done,"cached":c.cached,
+        "errors":c.errors,"needs_player":c.needs
     }));
     Ok(())
 }
@@ -1045,7 +1499,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     eprintln!("usage:");
-    eprintln!("  mr-batch add [--name NICK] [--player N] [--kyoku LIST] [--force] [--json] FILES/DIRS...");
+    eprintln!("  mr-batch add [--name NICK] [--player N] [--kyoku LIST] [--jobs N] [--force] [--json] FILES/DIRS...");
     eprintln!("  mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]");
     eprintln!("  mr-batch check --log LOG --player N [--kyoku LIST]");
     eprintln!("  mr-batch list [--json]");

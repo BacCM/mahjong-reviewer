@@ -57,6 +57,11 @@ private:
     void batch_stop();
     void load_stats();
     void adopt_report();
+    int effective_jobs() const;
+    void batch_refresh_progress();
+    bool attach_batch_job(int pid);
+    void terminate_batch_job();
+    void close_batch_job();
     bool maybe_use_cache(int player, const std::string &filter,
                          const std::string &tactics);
     void append_batch_row(const std::string &path);
@@ -99,6 +104,8 @@ private:
     static void on_batch_stdout(GObject *, GAsyncResult *, gpointer);
     static void on_batch_wait(GObject *, GAsyncResult *, gpointer);
     static gboolean on_stats_draw(GtkWidget *, cairo_t *, gpointer);
+    static void on_batch_progress_cell(GtkTreeViewColumn *, GtkCellRenderer *,
+                                       GtkTreeModel *, GtkTreeIter *, gpointer);
     static void on_browse_reviewer(GtkButton *, gpointer);
     static void on_browse_akochan(GtkButton *, gpointer);
     static void on_browse_tactics(GtkButton *, gpointer);
@@ -157,6 +164,7 @@ private:
     GtkWidget *akochan_entry_ = nullptr;
     GtkWidget *tactics_entry_ = nullptr;
     GtkWidget *threads_spin_ = nullptr;
+    GtkWidget *parallel_spin_ = nullptr;
     GtkWidget *large_tiles_check_ = nullptr;
 
     ReportView *report_view_ = nullptr;
@@ -168,6 +176,11 @@ private:
     GDataInputStream *batch_stream_ = nullptr;
     size_t batch_total_ = 0;
     size_t batch_processed_ = 0;
+    int batch_active_ = 0;
+    int parallel_jobs_ = 0;
+#ifdef G_OS_WIN32
+    void *batch_job_ = nullptr;
+#endif
     std::vector<std::pair<int, double>> stats_bars_;
     guint progress_timer_ = 0;
     gint64 progress_start_us_ = 0;

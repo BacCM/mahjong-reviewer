@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -16,9 +17,36 @@
 
 #ifdef G_OS_WIN32
 #include <windows.h>
+#else
+#include <dirent.h>
+#include <signal.h>
 #endif
 
 namespace {
+
+std::string batch_kyoku_label(int kyoku) {
+    static const char winds[] = "ESWN";
+    if (kyoku < 0) kyoku = 0;
+    int round = kyoku / 4;
+    if (round > 3) round = 3;
+    return std::string(1, winds[round]) + std::to_string(kyoku % 4 + 1);
+}
+
+#ifndef G_OS_WIN32
+void kill_process_tree(pid_t pid) {
+    if (pid <= 0) return;
+    std::string dir = "/proc/" + std::to_string((long)pid) + "/task/" +
+                      std::to_string((long)pid) + "/children";
+    std::ifstream f(dir);
+    std::string line;
+    if (std::getline(f, line)) {
+        std::istringstream is(line);
+        long child = 0;
+        while (is >> child) kill_process_tree((pid_t)child);
+    }
+    kill(pid, SIGTERM);
+}
+#endif
 
 void dbg(const std::string &msg) {
     static int enabled = g_getenv("MR_DEBUG") ? 1 : 0;
@@ -591,17 +619,26 @@ void App::build_batch_page() {
                                 "dim");
     gtk_box_pack_start(GTK_BOX(batch_page_), batch_label_, FALSE, FALSE, 0);
 
-    batch_store_ = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    batch_store_ = gtk_list_store_new(3, G_TYPE_STRING, G_TYPE_INT,
+                                      G_TYPE_STRING);
     batch_store_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(batch_store_));
     GtkCellRenderer *r = gtk_cell_renderer_text_new();
     GtkTreeViewColumn *c1 =
         gtk_tree_view_column_new_with_attributes("Файл", r, "text", 0, nullptr);
     gtk_tree_view_column_set_expand(c1, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(batch_store_view_), c1);
+    GtkCellRenderer *rp = gtk_cell_renderer_progress_new();
+    GtkTreeViewColumn *cp =
+        gtk_tree_view_column_new_with_attributes("Прогресс", rp, "value", 1,
+                                                 nullptr);
+    gtk_tree_view_column_set_cell_data_func(cp, rp, on_batch_progress_cell,
+                                            nullptr, nullptr);
+    gtk_tree_view_column_set_min_width(cp, 150);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(batch_store_view_), cp);
     GtkCellRenderer *r2 = gtk_cell_renderer_text_new();
     GtkTreeViewColumn *c2 =
-        gtk_tree_view_column_new_with_attributes("Статус", r2, "text", 1, nullptr);
-    gtk_tree_view_column_set_min_width(c2, 220);
+        gtk_tree_view_column_new_with_attributes("Статус", r2, "text", 2, nullptr);
+    gtk_tree_view_column_set_min_width(c2, 240);
     gtk_tree_view_append_column(GTK_TREE_VIEW(batch_store_view_), c2);
     GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_container_add(GTK_CONTAINER(scroll), batch_store_view_);
@@ -726,6 +763,8 @@ void App::load_settings() {
         if (v) g_free(v);
         gint t = g_key_file_get_integer(kf, "options", "threads", nullptr);
         if (t > 0) gtk_spin_button_set_value(GTK_SPIN_BUTTON(threads_spin_), t);
+        gint pj = g_key_file_get_integer(kf, "options", "parallel_jobs", nullptr);
+        if (pj >= 0) parallel_jobs_ = pj;
         gboolean large = g_key_file_get_boolean(kf, "options", "large_tiles",
                                                 nullptr);
         large_tiles_ = large;
@@ -770,6 +809,7 @@ void App::save_settings() {
         g_key_file_set_integer(kf, "options", "threads",
                                gtk_spin_button_get_value_as_int(
                                    GTK_SPIN_BUTTON(threads_spin_)));
+    g_key_file_set_integer(kf, "options", "parallel_jobs", parallel_jobs_);
     g_key_file_set_boolean(kf, "options", "large_tiles", large_tiles_);
     g_key_file_set_string(kf, "options", "player_name", player_name_.c_str());
     g_key_file_set_integer(kf, "window", "width", win_width_);
@@ -835,9 +875,21 @@ void App::open_settings_dialog() {
                               gtk_spin_button_get_value(GTK_SPIN_BUTTON(threads_spin_)));
     gtk_grid_attach(GTK_GRID(grid), threads, 1, 3, 1, 1);
 
+    GtkWidget *pl = gtk_label_new("Параллельных разборов:");
+    gtk_label_set_xalign(GTK_LABEL(pl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), pl, 0, 5, 1, 1);
+    GtkWidget *parallel = gtk_spin_button_new_with_range(0, 16, 1);
+    gtk_widget_set_tooltip_text(parallel, "0 — авто: min(4, число ядер)");
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(parallel), parallel_jobs_);
+    gtk_grid_attach(GTK_GRID(grid), parallel, 1, 5, 1, 1);
+    GtkWidget *plhint = gtk_label_new("0 = авто");
+    gtk_label_set_xalign(GTK_LABEL(plhint), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(plhint), "dim");
+    gtk_grid_attach(GTK_GRID(grid), plhint, 2, 5, 1, 1);
+
     GtkWidget *large = gtk_check_button_new_with_label("Крупные плитки");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large), large_tiles_);
-    gtk_grid_attach(GTK_GRID(grid), large, 1, 5, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), large, 1, 6, 2, 1);
 
     GtkWidget *nl = gtk_label_new("Ваш ник в игре:");
     gtk_label_set_xalign(GTK_LABEL(nl), 0.0);
@@ -860,6 +912,8 @@ void App::open_settings_dialog() {
         gtk_spin_button_set_value(
             GTK_SPIN_BUTTON(threads_spin_),
             gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads)));
+        parallel_jobs_ =
+            gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(parallel));
         large_tiles_ = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(large));
         tile_set_large(large_tiles_);
         player_name_ = trimmed(gtk_entry_get_text(GTK_ENTRY(nick)));
@@ -932,8 +986,10 @@ void App::append_batch_row(const std::string &path) {
         ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(batch_store_), &it);
     }
     gtk_list_store_append(batch_store_, &it);
-    gtk_list_store_set(batch_store_, &it, 0, path.c_str(), 1, "ожидает", -1);
+    gtk_list_store_set(batch_store_, &it, 0, path.c_str(), 1, 0, 2,
+                       "ожидает", -1);
     batch_total_++;
+    batch_refresh_progress();
     char buf[64];
     g_snprintf(buf, sizeof(buf), "%zu/%zu", batch_processed_, batch_total_);
     gtk_progress_bar_set_text(GTK_PROGRESS_BAR(batch_progress_), buf);
@@ -969,6 +1025,109 @@ void App::batch_add_paths(const std::vector<std::string> &paths,
             ("В очереди: " + std::to_string(batch_total_)).c_str());
 }
 
+int App::effective_jobs() const {
+    if (parallel_jobs_ > 0) return parallel_jobs_;
+    int n = (int)g_get_num_processors();
+    int jobs = std::min(4, std::max(1, n));
+    return jobs;
+}
+
+void App::batch_refresh_progress() {
+    if (!batch_store_ || !batch_progress_) return;
+    double sum = 0.0;
+    size_t finished = 0;
+    size_t rows = 0;
+    GtkTreeIter it;
+    gboolean ok = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(batch_store_), &it);
+    while (ok) {
+        gint pct = 0;
+        gchar *status = nullptr;
+        gtk_tree_model_get(GTK_TREE_MODEL(batch_store_), &it, 1, &pct, 2,
+                           &status, -1);
+        std::string st = status ? status : "";
+        g_free(status);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        sum += pct / 100.0;
+        if (st == "готово" || st == "в кэше" || st == "ошибка" ||
+            st == "нужен игрок")
+            finished++;
+        rows++;
+        ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(batch_store_), &it);
+    }
+    size_t total = batch_total_ > 0 ? batch_total_ : rows;
+    double frac = total > 0 ? sum / (double)total : 0.0;
+    if (frac > 1.0) frac = 1.0;
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(batch_progress_), frac);
+    char buf[80];
+    g_snprintf(buf, sizeof(buf), "%zu/%zu", finished, total);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(batch_progress_), buf);
+    if (batch_proc_ && batch_label_) {
+        std::string text = "в работе: " + std::to_string(batch_active_) +
+                           " · готово: " + std::to_string(finished) + "/" +
+                           std::to_string(total);
+        gtk_label_set_text(GTK_LABEL(batch_label_), text.c_str());
+    }
+}
+
+bool App::attach_batch_job(int pid) {
+#ifdef G_OS_WIN32
+    close_batch_job();
+    if (pid <= 0) return false;
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) {
+        dbg("CreateJobObject failed err=" + std::to_string(GetLastError()));
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    ZeroMemory(&info, sizeof(info));
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info,
+                            sizeof(info));
+    HANDLE proc = OpenProcess(
+        PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION,
+        FALSE, (DWORD)pid);
+    if (!proc) {
+        dbg("OpenProcess failed pid=" + std::to_string(pid) + " err=" +
+            std::to_string(GetLastError()));
+        CloseHandle(job);
+        return false;
+    }
+    bool ok = AssignProcessToJobObject(job, proc) != 0;
+    DWORD assign_err = ok ? 0 : GetLastError();
+    CloseHandle(proc);
+    if (!ok) {
+        dbg("AssignProcessToJobObject failed pid=" + std::to_string(pid) +
+            " err=" + std::to_string(assign_err));
+        CloseHandle(job);
+        return false;
+    }
+    batch_job_ = job;
+    dbg("batch job attached pid=" + std::to_string(pid));
+    return true;
+#else
+    (void)pid;
+    return false;
+#endif
+}
+
+void App::terminate_batch_job() {
+#ifdef G_OS_WIN32
+    if (batch_job_) {
+        TerminateJobObject((HANDLE)batch_job_, 1);
+    }
+#endif
+}
+
+void App::close_batch_job() {
+#ifdef G_OS_WIN32
+    if (batch_job_) {
+        CloseHandle((HANDLE)batch_job_);
+        batch_job_ = nullptr;
+    }
+#endif
+}
+
 void App::batch_start() {
     if (batch_proc_) return;
     std::string cli = default_mr_batch();
@@ -984,7 +1143,7 @@ void App::batch_start() {
         gtk_tree_model_get(GTK_TREE_MODEL(batch_store_), &it, 0, &path, -1);
         if (path && *path) paths.push_back(path);
         g_free(path);
-        gtk_list_store_set(batch_store_, &it, 1, "ожидает", -1);
+        gtk_list_store_set(batch_store_, &it, 1, 0, 2, "ожидает", -1);
         ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(batch_store_), &it);
     }
     if (paths.empty()) {
@@ -993,6 +1152,7 @@ void App::batch_start() {
     }
     batch_total_ = paths.size();
     batch_processed_ = 0;
+    batch_active_ = 0;
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(batch_progress_), 0.0);
     char buf[64];
     g_snprintf(buf, sizeof(buf), "0/%zu", batch_total_);
@@ -1003,6 +1163,8 @@ void App::batch_start() {
     args.push_back(cli);
     args.push_back("add");
     args.push_back("--json");
+    args.push_back("--jobs");
+    args.push_back(std::to_string(effective_jobs()));
     if (!player_name_.empty()) {
         args.push_back("--name");
         args.push_back(player_name_);
@@ -1024,6 +1186,12 @@ void App::batch_start() {
         show_error(msg);
         return;
     }
+    {
+        const char *ident = g_subprocess_get_identifier(batch_proc_);
+        int pid = ident ? std::atoi(ident) : 0;
+        if (pid > 0) attach_batch_job(pid);
+        else dbg("batch pid not parsed");
+    }
     gtk_widget_set_sensitive(batch_start_button_, FALSE);
     gtk_widget_set_sensitive(batch_stop_button_, TRUE);
     GInputStream *pipe = g_subprocess_get_stdout_pipe(batch_proc_);
@@ -1036,7 +1204,36 @@ void App::batch_start() {
 }
 
 void App::batch_stop() {
-    if (batch_proc_) g_subprocess_force_exit(batch_proc_);
+    if (!batch_proc_) return;
+    dbg("batch_stop requested");
+#ifdef G_OS_WIN32
+    if (batch_job_) {
+        terminate_batch_job();
+    } else {
+        g_subprocess_force_exit(batch_proc_);
+    }
+#else
+    const char *ident = g_subprocess_get_identifier(batch_proc_);
+    int pid = ident ? std::atoi(ident) : 0;
+    if (pid > 0) {
+        kill_process_tree(pid);
+    } else {
+        g_subprocess_force_exit(batch_proc_);
+    }
+#endif
+    if (batch_label_) gtk_label_set_text(GTK_LABEL(batch_label_), "Остановка…");
+}
+
+void App::on_batch_progress_cell(GtkTreeViewColumn *, GtkCellRenderer *renderer,
+                                 GtkTreeModel *model, GtkTreeIter *iter,
+                                 gpointer) {
+    gint value = 0;
+    gtk_tree_model_get(model, iter, 1, &value, -1);
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+    char buf[16];
+    g_snprintf(buf, sizeof(buf), "%d%%", value);
+    g_object_set(renderer, "value", value, "text", buf, nullptr);
 }
 
 void App::on_batch_stdout(GObject *source, GAsyncResult *res,
@@ -1059,18 +1256,67 @@ void App::on_batch_stdout(GObject *source, GAsyncResult *res,
         return;
     }
     std::string event = ev.value("event", "");
-    if (event == "file") {
+    if (event == "progress") {
+        std::string file = ev.value("file", "");
+        int pct = (int)std::lround(ev.value("percent", 0.0));
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        std::string stage = ev.value("stage", "");
+        std::string display;
+        if (stage == "preparing") {
+            display = "подготовка";
+        } else if (stage == "writing") {
+            display = "формирование отчёта";
+        } else if (stage == "complete") {
+            display = "готово";
+        } else {
+            int kyoku = ev.value("kyoku", 0);
+            int honba = ev.value("honba", 0);
+            int junme = ev.value("junme", 0);
+            display = batch_kyoku_label(kyoku);
+            if (honba > 0) display += "-" + std::to_string(honba);
+            display += " · ход " + std::to_string(junme);
+        }
+        self->batch_active_ = ev.value("active", self->batch_active_);
+        GtkTreeIter it;
+        gboolean ok = gtk_tree_model_get_iter_first(
+            GTK_TREE_MODEL(self->batch_store_), &it);
+        while (ok) {
+            gchar *path = nullptr;
+            gtk_tree_model_get(GTK_TREE_MODEL(self->batch_store_), &it, 0,
+                               &path, -1);
+            bool same = path && file == path;
+            g_free(path);
+            if (same) {
+                gtk_list_store_set(self->batch_store_, &it, 1, pct, 2,
+                                   display.c_str(), -1);
+                break;
+            }
+            ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(self->batch_store_),
+                                          &it);
+        }
+        self->batch_refresh_progress();
+    } else if (event == "file") {
         std::string file = ev.value("file", "");
         std::string status = ev.value("status", "");
         std::string display;
-        if (status == "cached") display = "в кэше";
-        else if (status == "reviewing") display = "разбирается";
-        else if (status == "reviewed") display = "готово";
-        else if (status == "needs_player") display = "нужен игрок";
-        else if (status == "error") {
+        int pct = -1;
+        if (status == "cached") {
+            display = "в кэше";
+            pct = 100;
+        } else if (status == "reviewing") {
+            display = "разбирается";
+        } else if (status == "reviewed") {
+            display = "готово";
+            pct = 100;
+        } else if (status == "needs_player") {
+            display = "нужен игрок";
+            pct = 0;
+        } else if (status == "error") {
             display = "ошибка";
             std::string e = ev.value("error", "");
             if (!e.empty()) display += ": " + e;
+            pct = 0;
         } else display = status;
         GtkTreeIter it;
         gboolean ok = gtk_tree_model_get_iter_first(
@@ -1079,41 +1325,31 @@ void App::on_batch_stdout(GObject *source, GAsyncResult *res,
             gchar *path = nullptr;
             gchar *old_status = nullptr;
             gtk_tree_model_get(GTK_TREE_MODEL(self->batch_store_), &it, 0,
-                               &path, 1, &old_status, -1);
+                               &path, 2, &old_status, -1);
             bool same = path && file == path;
             std::string old = old_status ? old_status : "";
             g_free(path);
             g_free(old_status);
             if (same) {
-                gtk_list_store_set(self->batch_store_, &it, 1, display.c_str(),
-                                   -1);
+                if (pct >= 0)
+                    gtk_list_store_set(self->batch_store_, &it, 1, pct, 2,
+                                       display.c_str(), -1);
+                else
+                    gtk_list_store_set(self->batch_store_, &it, 2,
+                                       display.c_str(), -1);
                 bool was_final = old == "готово" || old == "в кэше" ||
                                  old == "ошибка" || old == "нужен игрок";
                 bool is_final = status == "reviewed" || status == "cached" ||
                                 status == "error" || status == "needs_player";
-                if (is_final && !was_final) {
-                    self->batch_processed_++;
-                    double frac = self->batch_total_ > 0
-                                      ? (double)self->batch_processed_ /
-                                            self->batch_total_
-                                      : 0.0;
-                    gtk_progress_bar_set_fraction(
-                        GTK_PROGRESS_BAR(self->batch_progress_), frac);
-                    char buf[64];
-                    g_snprintf(buf, sizeof(buf), "%zu/%zu",
-                               self->batch_processed_, self->batch_total_);
-                    gtk_progress_bar_set_text(
-                        GTK_PROGRESS_BAR(self->batch_progress_), buf);
-                }
+                if (is_final && !was_final) self->batch_processed_++;
                 break;
             }
             ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(self->batch_store_),
                                           &it);
         }
-        if (status == "reviewing")
-            gtk_label_set_text(GTK_LABEL(self->batch_label_),
-                               ("Разбор: " + base_name(file)).c_str());
+        self->batch_refresh_progress();
     } else if (event == "summary") {
+        self->batch_active_ = 0;
         std::string text = "Готово: " + std::to_string(ev.value("done", 0)) +
                            ", из кэша: " + std::to_string(ev.value("cached", 0)) +
                            ", ошибок: " + std::to_string(ev.value("errors", 0));
@@ -1138,6 +1374,9 @@ void App::on_batch_wait(GObject *source, GAsyncResult *res, gpointer user_data) 
         g_object_unref(self->batch_proc_);
         self->batch_proc_ = nullptr;
     }
+    self->close_batch_job();
+    self->batch_active_ = 0;
+    self->batch_refresh_progress();
     gtk_widget_set_sensitive(self->batch_start_button_, TRUE);
     gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
 }
