@@ -699,11 +699,27 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn CloseHandle(handle: isize) -> i32;
-    fn GetLastError() -> u32;
+    fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessTimes(
+        handle: isize,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -713,13 +729,19 @@ fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     unsafe {
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle == 0 {
             // Access denied means the process exists but is protected.
-            return GetLastError() == 5;
+            return std::io::Error::last_os_error().raw_os_error() == Some(5);
         }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
         CloseHandle(handle);
-        true
+        if ok == 0 {
+            return true;
+        }
+        code == STILL_ACTIVE
     }
     #[cfg(not(windows))]
     {
@@ -727,14 +749,132 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-fn lock_pid(path: &Path) -> Option<u32> {
-    let text = fs::read_to_string(path).ok()?;
+/// Creation time of a process (Windows only), used to detect PID reuse.
+fn process_start(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    unsafe {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return None;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some(((creation.high as u64) << 32) | creation.low as u64)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn current_process_start() -> Option<u64> {
+    #[cfg(windows)]
+    unsafe {
+        let handle = GetCurrentProcess();
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        if ok == 0 {
+            return None;
+        }
+        Some(((creation.high as u64) << 32) | creation.low as u64)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[derive(Default)]
+struct LockInfo {
+    pid: Option<u32>,
+    start: Option<u64>,
+}
+
+fn lock_info(path: &Path) -> LockInfo {
+    let mut info = LockInfo::default();
+    let Ok(text) = fs::read_to_string(path) else {
+        return info;
+    };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("pid=") {
-            return rest.trim().parse().ok();
+            info.pid = rest.trim().parse().ok();
+        } else if let Some(rest) = line.strip_prefix("start=") {
+            info.start = rest.trim().parse().ok();
         }
     }
-    None
+    info
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    let info = lock_info(path);
+    let Some(pid) = info.pid else {
+        return false;
+    };
+    if !pid_alive(pid) {
+        return true;
+    }
+    if let (Some(expected), Some(actual)) = (info.start, process_start(pid)) {
+        if expected != actual {
+            return true;
+        }
+    }
+    false
+}
+
+fn cleanup_stale_locks(lib: &Path) {
+    let dir = lib.join("locks");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if lock_is_stale(&path) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Removes temporary reports left behind by processes that no longer exist.
+fn cleanup_orphan_tmp(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(rest) = name.split(".tmp-").nth(1) else {
+            continue;
+        };
+        let Some(pid_text) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_text.parse::<u32>() else {
+            continue;
+        };
+        let old = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age > Duration::from_secs(60))
+            .unwrap_or(false);
+        if old && !pid_alive(pid) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn acquire_lock(lib: &Path, key: &str, force: bool) -> Result<Option<LockGuard>, String> {
@@ -750,6 +890,9 @@ fn acquire_lock(lib: &Path, key: &str, force: bool) -> Result<Option<LockGuard>,
         {
             Ok(mut f) => {
                 let _ = writeln!(f, "pid={}", std::process::id());
+                if let Some(start) = current_process_start() {
+                    let _ = writeln!(f, "start={start}");
+                }
                 return Ok(Some(LockGuard { path }));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -762,10 +905,7 @@ fn acquire_lock(lib: &Path, key: &str, force: bool) -> Result<Option<LockGuard>,
                     .and_then(|t| t.elapsed().ok())
                     .map(|age| age > Duration::from_secs(3600))
                     .unwrap_or(false);
-                let dead = lock_pid(&path)
-                    .map(|pid| !pid_alive(pid))
-                    .unwrap_or(false);
-                if stale || dead {
+                if stale || lock_is_stale(&path) {
                     let _ = fs::remove_file(&path);
                     continue;
                 }
@@ -1168,6 +1308,8 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     let lib = library_dir(lib_arg.as_deref());
     fs::create_dir_all(lib.join("reports")).map_err(|e| e.to_string())?;
     fs::create_dir_all(lib.join("games")).map_err(|e| e.to_string())?;
+    cleanup_stale_locks(&lib);
+    cleanup_orphan_tmp(&lib.join("reports"));
 
     let reviewer = find_reviewer(reviewer_arg.as_deref()).ok_or("mjai-reviewer not found")?;
     let akochan = find_akochan(akochan_arg.as_deref()).ok_or("akochan not found")?;
