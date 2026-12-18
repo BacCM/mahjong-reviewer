@@ -78,6 +78,8 @@ int main(int argc, char **argv) {
     bool autostart = false;
     bool report_loaded = false;
     bool log_loaded = false;
+    bool page_loaded = false;
+    bool batch_run = false;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "--log" && i + 1 < argc) {
@@ -92,6 +94,18 @@ int main(int argc, char **argv) {
             app.set_kyoku_filter(argv[++i]);
         } else if (arg == "--auto") {
             autostart = true;
+        } else if (arg == "--batch") {
+            app.open_batch_page();
+            page_loaded = true;
+        } else if (arg == "--batch-add" && i + 1 < argc) {
+            app.open_batch_page();
+            app.queue_batch_path(argv[++i]);
+            page_loaded = true;
+        } else if (arg == "--batch-run") {
+            batch_run = true;
+        } else if (arg == "--stats") {
+            app.open_stats_page();
+            page_loaded = true;
         } else if (!arg.empty() && arg[0] != '-') {
             app.set_log_path(arg);
             log_loaded = true;
@@ -99,8 +113,10 @@ int main(int argc, char **argv) {
     }
 
     gtk_widget_show_all(app.window());
-    if (!autostart && !report_loaded && !log_loaded) app.show_home();
+    if (!autostart && !report_loaded && !log_loaded && !page_loaded)
+        app.show_home();
     if (autostart) app.queue_auto_start();
+    if (batch_run) app.queue_batch_start();
     gtk_main();
     return 0;
 }

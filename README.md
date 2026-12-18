@@ -7,9 +7,9 @@
 
 ## Что уже работает
 
-- Импорт `tenhou.net/6` JSON.
-- **Импорт HTML-отчётов** mjai-reviewer: из встроенного iframe tenhou.net/5
-  извлекается полный лог, раздачи объединяются, игрок берётся из `tw`.
+- Импорт `tenhou.net/6` JSON, HTML-отчётов и MJAI с парным tenhou.
+- **Пакетная обработка** файлов/папок с кэшем уже разобранных игр.
+- **Статистика**: сводка, таблица игр, график по раздачам.
 - Автоопределение места игрока по нику из настроек.
 - Два экрана: старт (drop-зона, недавние файлы) и рабочая область.
 - Перетаскивание JSON/HTML, экран подготовки, прогресс-бар, фильтр ошибок.
@@ -106,6 +106,48 @@ GUI делает это автоматически при открытии `.htm
 
 Если отчёт сохранён с `--without-log-viewer`, iframe нет — импорт невозможен.
 
+## Пакетная обработка и библиотека
+
+Старт → «Пакетная обработка…»: добавьте несколько файлов или папку
+(рекурсивно). Поддерживаются `json`, `jsonl`, `html`. Очередь показывает
+статусы `в кэше / разбирается / готово / ошибка / нужен игрок`.
+
+Уже разобранные игры кэшируются в
+`%LOCALAPPDATA%\mahjong-reviewer\library`:
+
+```
+games/<sha256>.json    # метаданные и извлечённые метрики
+reports/<sha256>.json  # полный отчёт mjai-reviewer
+```
+
+Ключ кэша — хэш tenhou-лога + игрок + фильтр раздач + настройки тактики.
+Повторный запуск не вызывает akochan. Частичные разборы (`-k`) сохраняются,
+но в общую статистику не входят.
+
+CLI:
+
+```bash
+mr-batch add [--name НИК] [--player N] [--kyoku E2] [--force] [--json] FILES/DIRS...
+mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]
+mr-batch check --log LOG --player N [--kyoku LIST]
+mr-batch list [--json]
+mr-batch stats [--name НИК] [--json]
+```
+
+Одиночный разбор проверяет кэш: если игра уже есть, приложение спрашивает
+«Использовать кэш / Пересчитать / Отмена». При пересчёте запись и отчёт в
+библиотеке обновляются (`mr-batch adopt`); статистика учитывает и одиночные,
+и пакетные разборы.
+
+Файлы без найденного игрока получают статус `нужен игрок` — пакет продолжает
+остальные.
+
+## Статистика
+
+Старт → «Статистика»: сводка (игры, решения, средний рейтинг, match%, ошибки,
+EV loss), таблица игр и график match% по раздачам E1…N4. Считается по
+`games/*.json` для указанного ника; частичные игры исключены.
+
 ## Сборка
 
 ### Windows (MSYS2, MinGW-w64)
@@ -143,7 +185,14 @@ cmake --build build
 bash scripts/build-mr-import.sh
 ```
 
+Библиотека и статистика:
+
+```bash
+bash scripts/build-mr-batch.sh
+```
+
 `tools/mr-import/target/release/mr-import.exe` — CLI для `info` и `from-html`.
+`tools/mr-batch/target/release/mr-batch.exe` — `add/list/stats`.
 
 ### Linux
 
@@ -188,9 +237,11 @@ gui/src                     # GTK-приложение
 gui/assets/tiles            # SVG + PNG плитки (37 ассетов)
 gui/third_party/nlohmann    # JSON-парсер (header-only)
 tools/mr-import             # CLI: info / from-html (извлечение лога из HTML)
+tools/mr-batch              # CLI: пакетный разбор, кэш, статистика
 scripts/build-akochan.sh    # сборка движка (Windows/MinGW)
 scripts/build-linux.sh      # сборка под Linux
 scripts/build-mr-import.sh  # сборка mr-import
+scripts/build-mr-batch.sh   # сборка mr-batch
 scripts/package-windows.sh  # переносимый dist/
 scripts/rasterize-tiles.sh  # SVG → PNG для плиток
 run-gui.bat                 # запуск на Windows

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -177,6 +178,28 @@ std::string default_mr_import() {
                 "release/" +
                 exe_name("mr-import"));
     return pick_path(c);
+}
+
+std::string default_mr_batch() {
+    std::string env = env_or("MR_BATCH");
+    if (!env.empty()) return env;
+    std::string d = exe_dir();
+    std::vector<std::string> c;
+    for (const std::string &base : {d, d + "/..", d + "/../.."}) {
+        c.push_back(base + "/" + exe_name("mr-batch"));
+        c.push_back(base + "/tools/mr-batch/target/release/" +
+                    exe_name("mr-batch"));
+    }
+    c.push_back("D:/fun_files/mahjong/application/tools/mr-batch/target/"
+                "release/" +
+                exe_name("mr-batch"));
+    return pick_path(c);
+}
+
+std::string default_library_dir() {
+    const char *local = g_getenv("LOCALAPPDATA");
+    std::string base = local ? local : g_get_home_dir();
+    return base + "/mahjong-reviewer/library";
 }
 
 bool run_capture(const std::vector<std::string> &args, std::string &out,
@@ -385,6 +408,16 @@ void App::build_start_page() {
     gtk_box_pack_start(GTK_BOX(buttons), open_rep, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(drop), buttons, FALSE, FALSE, 0);
 
+    GtkWidget *tools_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(tools_row, GTK_ALIGN_CENTER);
+    GtkWidget *batch_btn = gtk_button_new_with_label("Пакетная обработка…");
+    GtkWidget *stats_btn = gtk_button_new_with_label("Статистика");
+    g_signal_connect(batch_btn, "clicked", G_CALLBACK(on_open_batch), this);
+    g_signal_connect(stats_btn, "clicked", G_CALLBACK(on_open_stats), this);
+    gtk_box_pack_start(GTK_BOX(tools_row), batch_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tools_row), stats_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(start_page_), tools_row, FALSE, FALSE, 0);
+
     GtkWidget *recent_title = gtk_label_new("Недавние");
     gtk_style_context_add_class(gtk_widget_get_style_context(recent_title),
                                 "section-title");
@@ -513,6 +546,116 @@ void App::build_progress_page() {
     gtk_stack_add_named(GTK_STACK(stack_), progress_page_, "progress");
 }
 
+void App::build_batch_page() {
+    batch_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(batch_page_), 24);
+
+    GtkWidget *title = gtk_label_new("Пакетная обработка");
+    gtk_style_context_add_class(gtk_widget_get_style_context(title),
+                                "big-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(batch_page_), title, FALSE, FALSE, 0);
+
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *add_files = gtk_button_new_with_label("Добавить файлы…");
+    GtkWidget *add_folder = gtk_button_new_with_label("Добавить папку…");
+    batch_start_button_ = gtk_button_new_with_label("Запустить");
+    gtk_style_context_add_class(
+        gtk_widget_get_style_context(batch_start_button_), "suggested-action");
+    batch_stop_button_ = gtk_button_new_with_label("Остановить");
+    gtk_widget_set_sensitive(batch_stop_button_, FALSE);
+    GtkWidget *to_stats = gtk_button_new_with_label("Статистика");
+    g_signal_connect(add_files, "clicked", G_CALLBACK(on_batch_add_files), this);
+    g_signal_connect(add_folder, "clicked", G_CALLBACK(on_batch_add_folder),
+                     this);
+    g_signal_connect(batch_start_button_, "clicked",
+                     G_CALLBACK(on_batch_start), this);
+    g_signal_connect(batch_stop_button_, "clicked", G_CALLBACK(on_batch_stop),
+                     this);
+    g_signal_connect(to_stats, "clicked", G_CALLBACK(on_batch_stats), this);
+    gtk_box_pack_start(GTK_BOX(toolbar), add_files, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), add_folder, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), batch_start_button_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), batch_stop_button_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), to_stats, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(batch_page_), toolbar, FALSE, FALSE, 0);
+
+    batch_progress_ = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(batch_progress_), TRUE);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(batch_progress_), "0/0");
+    gtk_box_pack_start(GTK_BOX(batch_page_), batch_progress_, FALSE, FALSE, 0);
+
+    batch_label_ = gtk_label_new("Добавьте файлы или папку.");
+    gtk_label_set_xalign(GTK_LABEL(batch_label_), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(batch_label_),
+                                "dim");
+    gtk_box_pack_start(GTK_BOX(batch_page_), batch_label_, FALSE, FALSE, 0);
+
+    batch_store_ = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    batch_store_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(batch_store_));
+    GtkCellRenderer *r = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *c1 =
+        gtk_tree_view_column_new_with_attributes("Файл", r, "text", 0, nullptr);
+    gtk_tree_view_column_set_expand(c1, TRUE);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(batch_store_view_), c1);
+    GtkCellRenderer *r2 = gtk_cell_renderer_text_new();
+    GtkTreeViewColumn *c2 =
+        gtk_tree_view_column_new_with_attributes("Статус", r2, "text", 1, nullptr);
+    gtk_tree_view_column_set_min_width(c2, 220);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(batch_store_view_), c2);
+    GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_container_add(GTK_CONTAINER(scroll), batch_store_view_);
+    gtk_box_pack_start(GTK_BOX(batch_page_), scroll, TRUE, TRUE, 0);
+
+    gtk_stack_add_named(GTK_STACK(stack_), batch_page_, "batch");
+}
+
+void App::build_stats_page() {
+    stats_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(stats_page_), 24);
+
+    GtkWidget *title = gtk_label_new("Статистика");
+    gtk_style_context_add_class(gtk_widget_get_style_context(title),
+                                "big-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(stats_page_), title, FALSE, FALSE, 0);
+
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *refresh = gtk_button_new_with_label("Обновить");
+    g_signal_connect(refresh, "clicked", G_CALLBACK(on_stats_refresh), this);
+    gtk_box_pack_start(GTK_BOX(toolbar), refresh, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(stats_page_), toolbar, FALSE, FALSE, 0);
+
+    stats_summary_ = gtk_label_new("Нет данных.");
+    gtk_label_set_use_markup(GTK_LABEL(stats_summary_), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(stats_summary_), 0.0);
+    gtk_box_pack_start(GTK_BOX(stats_page_), stats_summary_, FALSE, FALSE, 0);
+
+    stats_chart_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(stats_chart_, -1, 180);
+    g_signal_connect(stats_chart_, "draw", G_CALLBACK(on_stats_draw), this);
+    gtk_box_pack_start(GTK_BOX(stats_page_), stats_chart_, FALSE, FALSE, 0);
+
+    stats_store_ = gtk_list_store_new(6, G_TYPE_STRING, G_TYPE_STRING,
+                                      G_TYPE_STRING, G_TYPE_STRING,
+                                      G_TYPE_STRING, G_TYPE_STRING);
+    stats_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(stats_store_));
+    const char *titles[] = {"Дата", "Правило", "Рейтинг", "Match%", "Ошибки",
+                            "EV loss"};
+    for (int i = 0; i < 6; i++) {
+        GtkCellRenderer *r = gtk_cell_renderer_text_new();
+        GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(
+            titles[i], r, "text", i, nullptr);
+        if (i == 1) gtk_tree_view_column_set_expand(c, TRUE);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(stats_view_), c);
+    }
+    GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_container_add(GTK_CONTAINER(scroll), stats_view_);
+    gtk_box_pack_start(GTK_BOX(stats_page_), scroll, TRUE, TRUE, 0);
+
+    gtk_stack_add_named(GTK_STACK(stack_), stats_page_, "stats");
+}
+
 void App::build_ui() {
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css, kCss, -1, nullptr);
@@ -538,6 +681,8 @@ void App::build_ui() {
     build_start_page();
     build_prepare_page();
     build_progress_page();
+    build_batch_page();
+    build_stats_page();
 
     // Hidden model widgets for settings (paths/threads are edited in a dialog).
     reviewer_entry_ = gtk_entry_new();
@@ -758,6 +903,438 @@ void App::show_report() {
     gtk_label_set_text(GTK_LABEL(top_title_),
                        shown.empty() ? "Отчёт"
                                      : ("Отчёт · " + shown).c_str());
+}
+
+void App::show_batch() {
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "batch");
+    gtk_widget_show(topbar_);
+    gtk_widget_set_sensitive(back_button_, TRUE);
+    gtk_label_set_text(GTK_LABEL(top_title_), "Пакетная обработка");
+}
+
+void App::show_stats() {
+    load_stats();
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "stats");
+    gtk_widget_show(topbar_);
+    gtk_widget_set_sensitive(back_button_, TRUE);
+    gtk_label_set_text(GTK_LABEL(top_title_), "Статистика");
+}
+
+void App::append_batch_row(const std::string &path) {
+    GtkTreeIter it;
+    gboolean ok = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(batch_store_), &it);
+    while (ok) {
+        gchar *existing = nullptr;
+        gtk_tree_model_get(GTK_TREE_MODEL(batch_store_), &it, 0, &existing, -1);
+        bool same = existing && path == existing;
+        g_free(existing);
+        if (same) return;
+        ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(batch_store_), &it);
+    }
+    gtk_list_store_append(batch_store_, &it);
+    gtk_list_store_set(batch_store_, &it, 0, path.c_str(), 1, "ожидает", -1);
+    batch_total_++;
+    char buf[64];
+    g_snprintf(buf, sizeof(buf), "%zu/%zu", batch_processed_, batch_total_);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(batch_progress_), buf);
+}
+
+void App::batch_add_paths(const std::vector<std::string> &paths,
+                          bool recursive) {
+    for (const auto &p : paths) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(p, ec)) {
+            if (!recursive) continue;
+            for (auto it = std::filesystem::recursive_directory_iterator(
+                     p, std::filesystem::directory_options::skip_permission_denied,
+                     ec);
+                 it != std::filesystem::recursive_directory_iterator();
+                 it.increment(ec)) {
+                if (ec) break;
+                if (!it->is_regular_file()) continue;
+                std::string ext = it->path().extension().string();
+                for (char &c : ext)
+                    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                if (ext == ".json" || ext == ".jsonl" || ext == ".html" ||
+                    ext == ".htm")
+                    append_batch_row(it->path().string());
+            }
+        } else if (std::filesystem::is_regular_file(p, ec)) {
+            append_batch_row(p);
+        }
+    }
+    if (batch_label_)
+        gtk_label_set_text(
+            GTK_LABEL(batch_label_),
+            ("В очереди: " + std::to_string(batch_total_)).c_str());
+}
+
+void App::batch_start() {
+    if (batch_proc_) return;
+    std::string cli = default_mr_batch();
+    if (!exists(cli)) {
+        show_error("Не найден mr-batch.exe. Соберите tools/mr-batch.");
+        return;
+    }
+    std::vector<std::string> paths;
+    GtkTreeIter it;
+    gboolean ok = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(batch_store_), &it);
+    while (ok) {
+        gchar *path = nullptr;
+        gtk_tree_model_get(GTK_TREE_MODEL(batch_store_), &it, 0, &path, -1);
+        if (path && *path) paths.push_back(path);
+        g_free(path);
+        gtk_list_store_set(batch_store_, &it, 1, "ожидает", -1);
+        ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(batch_store_), &it);
+    }
+    if (paths.empty()) {
+        show_error("Очередь пуста.");
+        return;
+    }
+    batch_total_ = paths.size();
+    batch_processed_ = 0;
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(batch_progress_), 0.0);
+    char buf[64];
+    g_snprintf(buf, sizeof(buf), "0/%zu", batch_total_);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(batch_progress_), buf);
+    gtk_label_set_text(GTK_LABEL(batch_label_), "Запуск…");
+
+    std::vector<std::string> args;
+    args.push_back(cli);
+    args.push_back("add");
+    args.push_back("--json");
+    if (!player_name_.empty()) {
+        args.push_back("--name");
+        args.push_back(player_name_);
+    }
+    for (const auto &p : paths) args.push_back(p);
+    std::vector<const char *> argv;
+    for (const auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+
+    GError *err = nullptr;
+    GSubprocessLauncher *launcher =
+        g_subprocess_launcher_new((GSubprocessFlags)(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE));
+    batch_proc_ = g_subprocess_launcher_spawnv(launcher, argv.data(), &err);
+    g_object_unref(launcher);
+    if (!batch_proc_) {
+        std::string msg = err ? err->message : "не удалось запустить mr-batch";
+        if (err) g_error_free(err);
+        show_error(msg);
+        return;
+    }
+    gtk_widget_set_sensitive(batch_start_button_, FALSE);
+    gtk_widget_set_sensitive(batch_stop_button_, TRUE);
+    GInputStream *pipe = g_subprocess_get_stdout_pipe(batch_proc_);
+    batch_stream_ = g_data_input_stream_new(pipe);
+    g_data_input_stream_set_newline_type(batch_stream_,
+                                         G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    g_data_input_stream_read_line_async(batch_stream_, G_PRIORITY_DEFAULT,
+                                        nullptr, on_batch_stdout, this);
+    g_subprocess_wait_async(batch_proc_, nullptr, on_batch_wait, this);
+}
+
+void App::batch_stop() {
+    if (batch_proc_) g_subprocess_force_exit(batch_proc_);
+}
+
+void App::on_batch_stdout(GObject *source, GAsyncResult *res,
+                          gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GDataInputStream *stream = G_DATA_INPUT_STREAM(source);
+    GError *err = nullptr;
+    gchar *line =
+        g_data_input_stream_read_line_finish_utf8(stream, res, nullptr, &err);
+    if (err) g_error_free(err);
+    if (!line) return;
+    std::string text = line;
+    g_free(line);
+    nlohmann::json ev;
+    try {
+        ev = nlohmann::json::parse(text);
+    } catch (const std::exception &) {
+        g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
+                                            on_batch_stdout, self);
+        return;
+    }
+    std::string event = ev.value("event", "");
+    if (event == "file") {
+        std::string file = ev.value("file", "");
+        std::string status = ev.value("status", "");
+        std::string display;
+        if (status == "cached") display = "в кэше";
+        else if (status == "reviewing") display = "разбирается";
+        else if (status == "reviewed") display = "готово";
+        else if (status == "needs_player") display = "нужен игрок";
+        else if (status == "error") {
+            display = "ошибка";
+            std::string e = ev.value("error", "");
+            if (!e.empty()) display += ": " + e;
+        } else display = status;
+        GtkTreeIter it;
+        gboolean ok = gtk_tree_model_get_iter_first(
+            GTK_TREE_MODEL(self->batch_store_), &it);
+        while (ok) {
+            gchar *path = nullptr;
+            gchar *old_status = nullptr;
+            gtk_tree_model_get(GTK_TREE_MODEL(self->batch_store_), &it, 0,
+                               &path, 1, &old_status, -1);
+            bool same = path && file == path;
+            std::string old = old_status ? old_status : "";
+            g_free(path);
+            g_free(old_status);
+            if (same) {
+                gtk_list_store_set(self->batch_store_, &it, 1, display.c_str(),
+                                   -1);
+                bool was_final = old == "готово" || old == "в кэше" ||
+                                 old == "ошибка" || old == "нужен игрок";
+                bool is_final = status == "reviewed" || status == "cached" ||
+                                status == "error" || status == "needs_player";
+                if (is_final && !was_final) {
+                    self->batch_processed_++;
+                    double frac = self->batch_total_ > 0
+                                      ? (double)self->batch_processed_ /
+                                            self->batch_total_
+                                      : 0.0;
+                    gtk_progress_bar_set_fraction(
+                        GTK_PROGRESS_BAR(self->batch_progress_), frac);
+                    char buf[64];
+                    g_snprintf(buf, sizeof(buf), "%zu/%zu",
+                               self->batch_processed_, self->batch_total_);
+                    gtk_progress_bar_set_text(
+                        GTK_PROGRESS_BAR(self->batch_progress_), buf);
+                }
+                break;
+            }
+            ok = gtk_tree_model_iter_next(GTK_TREE_MODEL(self->batch_store_),
+                                          &it);
+        }
+        if (status == "reviewing")
+            gtk_label_set_text(GTK_LABEL(self->batch_label_),
+                               ("Разбор: " + base_name(file)).c_str());
+    } else if (event == "summary") {
+        std::string text = "Готово: " + std::to_string(ev.value("done", 0)) +
+                           ", из кэша: " + std::to_string(ev.value("cached", 0)) +
+                           ", ошибок: " + std::to_string(ev.value("errors", 0));
+        int needs = ev.value("needs_player", 0);
+        if (needs > 0) text += ", нужен игрок: " + std::to_string(needs);
+        gtk_label_set_text(GTK_LABEL(self->batch_label_), text.c_str());
+    }
+    g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
+                                        on_batch_stdout, self);
+}
+
+void App::on_batch_wait(GObject *source, GAsyncResult *res, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GError *err = nullptr;
+    g_subprocess_wait_finish(G_SUBPROCESS(source), res, &err);
+    if (err) g_error_free(err);
+    if (self->batch_stream_) {
+        g_object_unref(self->batch_stream_);
+        self->batch_stream_ = nullptr;
+    }
+    if (self->batch_proc_) {
+        g_object_unref(self->batch_proc_);
+        self->batch_proc_ = nullptr;
+    }
+    gtk_widget_set_sensitive(self->batch_start_button_, TRUE);
+    gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
+}
+
+bool App::maybe_use_cache(int player, const std::string &filter,
+                          const std::string &tactics) {
+    std::string cli = default_mr_batch();
+    if (!exists(cli) || !exists(log_path_)) return true;
+    std::vector<std::string> args = {cli, "check", "--log", log_path_,
+                                     "--player", std::to_string(player)};
+    if (!filter.empty()) {
+        args.push_back("--kyoku");
+        args.push_back(filter);
+    }
+    if (!tactics.empty()) {
+        args.push_back("--tactics");
+        args.push_back(tactics);
+    }
+    std::string out, err;
+    if (!run_capture(args, out, err)) return true;
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(out);
+    } catch (const std::exception &) {
+        return true;
+    }
+    if (!j.value("cached", false)) return true;
+    std::string report_path = j.value("report", "");
+    if (report_path.empty() || !exists(report_path)) return true;
+
+    std::ostringstream sec;
+    auto sm = j["summary"];
+    sec << "Рейтинг: " << sm.value("rating", 0.0)
+        << " · Match: " << sm.value("match_pct", 0.0) << "%"
+        << " · Решений: " << sm.value("total", 0)
+        << " · Ошибок: " << sm.value("disagree", 0);
+    std::string rule = j.value("rule", "");
+    if (!rule.empty()) sec << "\nПравило: " << rule;
+    std::string played = j.value("played_at", "");
+    if (!played.empty()) sec << " · " << played;
+
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(window_), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
+        GTK_BUTTONS_NONE, nullptr);
+    gtk_message_dialog_set_markup(GTK_MESSAGE_DIALOG(dialog),
+                                  "<b>Найдена сохранённая игра</b>");
+    gtk_message_dialog_format_secondary_markup(GTK_MESSAGE_DIALOG(dialog), "%s",
+                                               sec.str().c_str());
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "Использовать кэш", 1);
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "Пересчитать", 2);
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "Отмена", GTK_RESPONSE_CANCEL);
+    int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    if (response == 2) return true;
+    if (response != 1) return false;
+
+    Report report;
+    std::string load_error;
+    if (!load_report(report_path, report, load_error)) {
+        show_error(load_error);
+        return true;
+    }
+    last_report_ = report;
+    has_report_ = true;
+    report_view_->set_report(report);
+    show_report();
+    return false;
+}
+
+void App::adopt_report() {    if (last_player_ < 0 || !exists(log_path_) || !exists(out_path_)) return;
+    std::string cli = default_mr_batch();
+    if (!exists(cli)) return;
+    std::vector<std::string> args = {
+        cli, "adopt", "--log", log_path_, "--report", out_path_,
+        "--player", std::to_string(last_player_)};
+    if (!last_tactics_.empty()) {
+        args.push_back("--tactics");
+        args.push_back(last_tactics_);
+    }
+    if (!last_filter_.empty()) {
+        args.push_back("--kyoku");
+        args.push_back(last_filter_);
+    }
+    if (!player_name_.empty()) {
+        args.push_back("--name");
+        args.push_back(player_name_);
+    }
+    std::string out, err;
+    if (!run_capture(args, out, err))
+        dbg("adopt failed: " + (err.empty() ? out : err));
+}
+
+void App::load_stats() {    std::string cli = default_mr_batch();
+    if (!exists(cli)) {
+        gtk_label_set_text(GTK_LABEL(stats_summary_),
+                           "mr-batch не найден. Соберите tools/mr-batch.");
+        return;
+    }
+    std::vector<std::string> args = {cli, "stats", "--json"};
+    if (!player_name_.empty()) {
+        args.push_back("--name");
+        args.push_back(player_name_);
+    }
+    std::string out, err;
+    if (!run_capture(args, out, err)) {
+        gtk_label_set_text(GTK_LABEL(stats_summary_),
+                           ("Ошибка статистики: " + (err.empty() ? out : err))
+                               .c_str());
+        return;
+    }
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(out);
+    } catch (const std::exception &e) {
+        gtk_label_set_text(GTK_LABEL(stats_summary_), e.what());
+        return;
+    }
+    auto s = j["summary"];
+    std::ostringstream summary;
+    summary << "<b>Игр:</b> " << s.value("games", 0)
+            << " · <b>Решений:</b> " << s.value("decisions", 0)
+            << " · <b>Средний рейтинг:</b> " << s.value("rating_avg", 0.0)
+            << " · <b>Match:</b> " << s.value("match_pct", 0.0) << "%"
+            << " · <b>Ошибки:</b> " << s.value("error_pct", 0.0) << "%"
+            << " · <b>EV loss/реш.:</b> " << s.value("ev_loss_avg", 0.0);
+    gtk_label_set_markup(GTK_LABEL(stats_summary_), summary.str().c_str());
+
+    gtk_list_store_clear(stats_store_);
+    for (const auto &g : j["games"]) {
+        GtkTreeIter it;
+        gtk_list_store_append(stats_store_, &it);
+        auto sm = g["summary"];
+        std::string rating = std::to_string((int)sm.value("rating", 0.0));
+        std::string match = std::to_string((int)sm.value("match_pct", 0.0));
+        std::string errors = std::to_string((int)sm.value("disagree", 0));
+        std::string ev = std::to_string(sm.value("ev_loss_total", 0.0));
+        gtk_list_store_set(stats_store_, &it, 0,
+                           g.value("played_at", "").c_str(), 1,
+                           g.value("rule", "").c_str(), 2, rating.c_str(), 3,
+                           match.c_str(), 4, errors.c_str(), 5, ev.c_str(), -1);
+    }
+    stats_bars_.clear();
+    for (const auto &k : j["by_kyoku"]) {
+        int kyoku = k.value("kyoku", 0);
+        int entries = k.value("entries", 0);
+        int agree = k.value("agree", 0);
+        double pct = entries > 0 ? 100.0 * agree / entries : 0.0;
+        stats_bars_.emplace_back(kyoku, pct);
+    }
+    if (stats_chart_) gtk_widget_queue_draw(stats_chart_);
+}
+
+gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkAllocation alloc;
+    gtk_widget_get_allocation(widget, &alloc);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+    for (int i = 0; i <= 4; i++) {
+        double y = 10 + (alloc.height - 40) * i / 4.0;
+        cairo_move_to(cr, 40, y);
+        cairo_line_to(cr, alloc.width - 10, y);
+        cairo_stroke(cr);
+    }
+    if (self->stats_bars_.empty()) {
+        cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
+        cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 14);
+        cairo_move_to(cr, 40, alloc.height / 2.0);
+        cairo_show_text(cr, "Нет данных");
+        return FALSE;
+    }
+    int n = 16;
+    double left = 40, right = 10, bottom = 26, top = 10;
+    double w = (alloc.width - left - right) / n;
+    for (const auto &[kyoku, pct] : self->stats_bars_) {
+        if (kyoku < 0 || kyoku >= n) continue;
+        double h = (alloc.height - top - bottom) * (pct / 100.0);
+        double x = left + kyoku * w + 2;
+        double y = alloc.height - bottom - h;
+        cairo_set_source_rgb(cr, 0.13, 0.45, 0.75);
+        cairo_rectangle(cr, x, y, w - 4, h);
+        cairo_fill(cr);
+    }
+    cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 10);
+    for (int i = 0; i < n; i++) {
+        std::string label = kyoku_name(i);
+        double x = left + i * w + w / 2.0 - 8;
+        cairo_move_to(cr, x, alloc.height - 8);
+        cairo_show_text(cr, label.c_str());
+    }
+    return FALSE;
 }
 
 bool App::parse_log_json(const std::string &path,
@@ -1372,6 +1949,10 @@ void App::start_review() {
         }
         kyoku = expanded;
     }
+    last_player_ = player;
+    last_filter_ = kyoku;
+    last_tactics_ = tactics;
+    if (!maybe_use_cache(player, kyoku, tactics)) return;
     int threads = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads_spin_));
     save_settings();
 
@@ -1540,6 +2121,7 @@ void App::finish_review(bool success, const std::string &error) {
     report_view_->set_report(report);
     last_report_ = report;
     has_report_ = true;
+    adopt_report();
     add_recent(out_path_);
     show_report();
 }
@@ -1570,6 +2152,81 @@ void App::queue_auto_start() {
 void App::show_home() { show_start(); }
 
 void App::show_report_file(const std::string &path) { open_report_file(path); }
+void App::open_batch_page() { show_batch(); }
+void App::open_stats_page() { show_stats(); }
+void App::queue_batch_path(const std::string &path) {
+    batch_add_paths({path}, true);
+}
+void App::queue_batch_start() {
+    g_idle_add_full(
+        G_PRIORITY_DEFAULT,
+        [](gpointer p) -> gboolean {
+            static_cast<App *>(p)->batch_start();
+            return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+}
+
+void App::on_batch_add_files(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Добавить логи", GTK_WINDOW(self->window_), GTK_FILE_CHOOSER_ACTION_OPEN,
+        "Отмена", GTK_RESPONSE_CANCEL, "Добавить", GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(dialog), TRUE);
+    GtkFileFilter *f = gtk_file_filter_new();
+    gtk_file_filter_set_name(f, "Логи и отчёты");
+    gtk_file_filter_add_pattern(f, "*.json");
+    gtk_file_filter_add_pattern(f, "*.jsonl");
+    gtk_file_filter_add_pattern(f, "*.html");
+    gtk_file_filter_add_pattern(f, "*.htm");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), f);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
+        std::vector<std::string> paths;
+        for (GSList *it = files; it; it = it->next) {
+            paths.push_back(static_cast<char *>(it->data));
+            g_free(it->data);
+        }
+        g_slist_free(files);
+        self->batch_add_paths(paths, false);
+    }
+    gtk_widget_destroy(dialog);
+}
+
+void App::on_batch_add_folder(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Добавить папку", GTK_WINDOW(self->window_),
+        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "Отмена", GTK_RESPONSE_CANCEL,
+        "Добавить", GTK_RESPONSE_ACCEPT, nullptr);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        gchar *dir = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (dir) {
+            self->batch_add_paths({dir}, true);
+            g_free(dir);
+        }
+    }
+    gtk_widget_destroy(dialog);
+}
+
+void App::on_batch_start(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->batch_start();
+}
+void App::on_batch_stop(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->batch_stop();
+}
+void App::on_batch_stats(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->show_stats();
+}
+void App::on_open_batch(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->show_batch();
+}
+void App::on_open_stats(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->show_stats();
+}
+void App::on_stats_refresh(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->load_stats();
+}
 
 void App::on_choose_log(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->choose_log();
@@ -1653,12 +2310,24 @@ void App::on_drag_data(GtkWidget *, GdkDragContext *, gint, gint,
     App *self = static_cast<App *>(user_data);
     gchar **uris = gtk_selection_data_get_uris(data);
     if (!uris) return;
-    for (int i = 0; uris[i]; i++) {
-        gchar *path = g_filename_from_uri(uris[i], nullptr, nullptr);
-        if (path) {
-            self->open_any_file(path);
-            g_free(path);
-            break;
+    const char *page = gtk_stack_get_visible_child_name(GTK_STACK(self->stack_));
+    bool batch = page && std::string(page) == "batch";
+    if (batch) {
+        for (int i = 0; uris[i]; i++) {
+            gchar *path = g_filename_from_uri(uris[i], nullptr, nullptr);
+            if (path) {
+                self->batch_add_paths({path}, true);
+                g_free(path);
+            }
+        }
+    } else {
+        for (int i = 0; uris[i]; i++) {
+            gchar *path = g_filename_from_uri(uris[i], nullptr, nullptr);
+            if (path) {
+                self->open_any_file(path);
+                g_free(path);
+                break;
+            }
         }
     }
     g_strfreev(uris);

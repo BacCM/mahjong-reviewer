@@ -24,4 +24,8 @@ echo "== mr-import =="
 cd "$ROOT/tools/mr-import"
 cargo build --release
 
+echo "== mr-batch =="
+cd "$ROOT/tools/mr-batch"
+cargo build --release
+
 echo "OK: $ROOT/gui/build/mahjong-reviewer-gtk"

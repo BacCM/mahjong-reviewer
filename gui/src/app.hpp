@@ -2,6 +2,7 @@
 
 #include <gtk/gtk.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "report.hpp"
@@ -18,6 +19,10 @@ public:
     void set_kyoku_filter(const std::string &filter);
     void queue_auto_start();
     void show_report_file(const std::string &path);
+    void open_batch_page();
+    void open_stats_page();
+    void queue_batch_path(const std::string &path);
+    void queue_batch_start();
 
 private:
     void build_ui();
@@ -25,6 +30,8 @@ private:
     void build_start_page();
     void build_prepare_page();
     void build_progress_page();
+    void build_batch_page();
+    void build_stats_page();
     void load_settings();
     void save_settings();
     void open_settings_dialog();
@@ -33,6 +40,8 @@ private:
     void show_prepare();
     void show_progress();
     void show_report();
+    void show_batch();
+    void show_stats();
 
     void choose_log();
     void choose_report();
@@ -43,6 +52,14 @@ private:
     void open_any_file(const std::string &path);
     void handle_html_file(const std::string &path);
     void handle_mjai_file(const std::string &path);
+    void batch_add_paths(const std::vector<std::string> &paths, bool recursive);
+    void batch_start();
+    void batch_stop();
+    void load_stats();
+    void adopt_report();
+    bool maybe_use_cache(int player, const std::string &filter,
+                         const std::string &tactics);
+    void append_batch_row(const std::string &path);
     void add_recent(const std::string &path);
     void rebuild_recent();
 
@@ -71,6 +88,17 @@ private:
     static void on_settings(GtkButton *, gpointer);
     static void on_back(GtkButton *, gpointer);
     static void on_window_destroy(GtkWidget *, gpointer);
+    static void on_batch_add_files(GtkButton *, gpointer);
+    static void on_batch_add_folder(GtkButton *, gpointer);
+    static void on_batch_start(GtkButton *, gpointer);
+    static void on_batch_stop(GtkButton *, gpointer);
+    static void on_batch_stats(GtkButton *, gpointer);
+    static void on_open_batch(GtkButton *, gpointer);
+    static void on_open_stats(GtkButton *, gpointer);
+    static void on_stats_refresh(GtkButton *, gpointer);
+    static void on_batch_stdout(GObject *, GAsyncResult *, gpointer);
+    static void on_batch_wait(GObject *, GAsyncResult *, gpointer);
+    static gboolean on_stats_draw(GtkWidget *, cairo_t *, gpointer);
     static void on_browse_reviewer(GtkButton *, gpointer);
     static void on_browse_akochan(GtkButton *, gpointer);
     static void on_browse_tactics(GtkButton *, gpointer);
@@ -108,6 +136,23 @@ private:
     GtkWidget *cancel_button_ = nullptr;
     GtkWidget *progress_log_ = nullptr;
 
+    GtkWidget *batch_page_ = nullptr;
+    GtkWidget *batch_store_view_ = nullptr;
+    GtkListStore *batch_store_ = nullptr;
+    GtkWidget *batch_progress_ = nullptr;
+    GtkWidget *batch_label_ = nullptr;
+    GtkWidget *batch_start_button_ = nullptr;
+    GtkWidget *batch_stop_button_ = nullptr;
+
+    GtkWidget *stats_page_ = nullptr;
+    GtkWidget *stats_summary_ = nullptr;
+    GtkWidget *stats_view_ = nullptr;
+    GtkListStore *stats_store_ = nullptr;
+    GtkWidget *stats_chart_ = nullptr;
+    int last_player_ = -1;
+    std::string last_filter_;
+    std::string last_tactics_;
+
     GtkWidget *reviewer_entry_ = nullptr;
     GtkWidget *akochan_entry_ = nullptr;
     GtkWidget *tactics_entry_ = nullptr;
@@ -119,6 +164,11 @@ private:
     bool has_report_ = false;
     GSubprocess *proc_ = nullptr;
     GDataInputStream *stderr_stream_ = nullptr;
+    GSubprocess *batch_proc_ = nullptr;
+    GDataInputStream *batch_stream_ = nullptr;
+    size_t batch_total_ = 0;
+    size_t batch_processed_ = 0;
+    std::vector<std::pair<int, double>> stats_bars_;
     guint progress_timer_ = 0;
     gint64 progress_start_us_ = 0;
     bool running_ = false;
