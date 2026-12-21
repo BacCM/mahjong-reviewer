@@ -117,7 +117,8 @@ GUI делает это автоматически при открытии `.htm
 включая akochan.
 
 Уже разобранные игры кэшируются в
-`%LOCALAPPDATA%\mahjong-reviewer\library`:
+`~/mahjong-reviewer/library` (Windows: `%USERPROFILE%\mahjong-reviewer\library`;
+переопределяется `MR_HOME` / `MR_LIBRARY`):
 
 ```
 games/<sha256>.json    # метаданные и извлечённые метрики
@@ -166,19 +167,32 @@ mr-fetch majsoul [--library DIR] [--out FILE] URL|UUID|FILE...
 mr-fetch majsoul --list
 ```
 
-Для входа используется запасной аккаунт Yostar/Mahjong Soul; файлы в
-`%LOCALAPPDATA%\mahjong-reviewer\`:
+Для входа используется запасной аккаунт Yostar/Mahjong Soul; файлы лежат в
+`~/mahjong-reviewer/` (Windows: `%USERPROFILE%\mahjong-reviewer\`,
+переопределяется `MR_HOME`):
 
 ```
 majsoul-token.txt   # Yostar token из US-MAJONGSOUL-account.token (websdk/cache)
 majsoul-uid.txt     # Yostar UID (числовой ID)
 majsoul-device.txt  # DeviceID из websdk/cache
+amae-token.txt      # Bearer-токен amae-koromo (если используется API)
+proxy.txt           # необязательно: http://user:pass@host:port
+settings.ini        # настройки GUI (в т.ч. прокси, ID amae, глубина)
 ```
 
+Старые данные из `%LOCALAPPDATA%\mahjong-reviewer\` при первом запуске
+копируются в `~/mahjong-reviewer/` (старая папка остаётся как резервная копия).
 Также поддерживаются переменные `MR_MAJSOUL_TOKEN`, `MR_MAJSOUL_UID`,
-`MR_MAJSOUL_DEVICE` и `HTTPS_PROXY`. Скачивание идёт с паузами между
-запросами; санма пока не поддерживается. Логи сохраняются в
-`library/logs/majsoul-<uuid>.tenhou.json`.
+`MR_MAJSOUL_DEVICE`, `MR_AMAE_TOKEN`, `MR_PROXY` и `HTTPS_PROXY`.
+Прокси также задаётся в «Настройках» GUI (поле «Прокси»); `mr-fetch` читает
+`proxy.txt`, если переменные окружения не заданы.
+
+Уже скачанные логи (`library/logs/majsoul-<uuid>.tenhou.json`) при повторном
+запуске не перекачиваются: `mr-fetch` проверяет файл, пишет событие `skipped`
+и не логинится в gateway, если качать нечего. Флаг `--force` перекачивает
+файлы заново. Скачивание идёт с паузами между запросами; санма пока не
+поддерживается. В GUI показывается подробный лог этапов, прошедшее время и
+пульсация прогресса.
 
 ### Список игр основного аккаунта через userscript
 
@@ -213,7 +227,7 @@ WebSocket-ответы списка игр на странице.
 **B. Напрямую через API с Bearer-токеном**
 - В DevTools → Сеть на странице amae-koromo найдите запрос
   `player_records` и скопируйте из заголовка `Authorization` значение после
-  `Bearer ` в `%LOCALAPPDATA%\mahjong-reviewer\amae-token.txt` (или передайте
+  `Bearer ` в `~/mahjong-reviewer/amae-token.txt` (или передайте
   через `--amae-token` / `MR_AMAE_TOKEN`; токен короткоживущий).
 - Затем:
   ```bash
@@ -224,8 +238,9 @@ WebSocket-ответы списка игр на странице.
 
 В GUI диалог «Mahjong Soul…» содержит поля **«ID игрока amae-koromo»** и
 **«Глубина (последних игр)»**, а также необязательное поле токена. Если ID
-заполнен, приложение передаёт `--amae-player ID --count N`; ошибки скачивания
-и истёкший токен показываются в интерфейсе.
+заполнен, приложение передаёт `--amae-player ID --count N`; введённые ID и
+глубина запоминаются в `settings.ini` и подставляются при следующем открытии.
+Ошибки скачивания и истёкший токен показываются в интерфейсе.
 
 Без токена amae-koromo вернёт HTTP 429 с требованием CAPTCHA — приложение
 покажет понятную ошибку.
@@ -295,9 +310,11 @@ cd ../tools/mr-import && cargo build --release
 
 ## Настройки
 
-Файл: `%LOCALAPPDATA%\mahjong-reviewer\settings.ini` (Linux:
-`~/.config/mahjong-reviewer/settings.ini`). В приложении — «Настройки путей и
-потоков»: пути к ядру/движку и число потоков OpenMP.
+Файл: `~/mahjong-reviewer/settings.ini` (Windows:
+`%USERPROFILE%\mahjong-reviewer\settings.ini`; переопределяется `MR_HOME`).
+В приложении — «Настройки»: пути к ядру/движку, число потоков OpenMP,
+параллельных разборов, ник, прокси. В `[options]` также хранятся `proxy`,
+`amae_player`, `amae_depth`.
 Пути по умолчанию ищутся рядом с exe (`mjai-reviewer`, `third_party/...`),
 а также в исходном дереве проекта.
 
@@ -313,8 +330,8 @@ cd ../tools/mr-import && cargo build --release
 - По умолчанию 1 поток OpenMP. На некоторых логах при `OMP_NUM_THREADS > 1`
   возможен `Assertion failed` в akochan; если нужно ускорение — увеличьте
   число потоков в настройках и проверьте конкретный лог.
-- Логи нужно готовить отдельно: приложение не скачивает их из Tenhou или
-  Mahjong Soul, а принимает готовый tenhou.net/6 JSON.
+- Логи Tenhou нужно готовить отдельно; Mahjong Soul-реплеи можно скачивать
+  через `mr-fetch` (см. раздел «Mahjong Soul»).
 
 ## Структура
 

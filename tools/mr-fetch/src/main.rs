@@ -3,35 +3,109 @@ mod md5;
 mod pb;
 mod ws;
 
+use serde_json::json;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static JSON_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn emit_json(v: serde_json::Value) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = writeln!(out, "{}", serde_json::to_string(&v).unwrap_or_default());
+    let _ = out.flush();
+}
+
+pub fn log_stage(stage: &str, msg: &str) {
+    if JSON_MODE.load(Ordering::Relaxed) {
+        emit_json(json!({"event":"log","stage":stage,"message":msg}));
+    } else {
+        eprintln!("[{stage}] {msg}");
+    }
+}
 
 fn env_nonempty(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn default_library() -> PathBuf {
-    if let Ok(v) = env::var("MR_LIBRARY") {
+fn home_root() -> PathBuf {
+    if let Some(v) = env_nonempty("MR_HOME") {
         return PathBuf::from(v);
     }
-    if let Ok(v) = env::var("LOCALAPPDATA") {
-        return PathBuf::from(v).join("mahjong-reviewer").join("library");
+    if let Some(v) = env_nonempty("USERPROFILE") {
+        return PathBuf::from(v).join("mahjong-reviewer");
     }
-    if let Ok(v) = env::var("HOME") {
-        return PathBuf::from(v).join(".local/share/mahjong-reviewer/library");
+    if let Some(v) = env_nonempty("HOME") {
+        return PathBuf::from(v).join("mahjong-reviewer");
     }
-    PathBuf::from("library")
+    PathBuf::from("mahjong-reviewer")
+}
+
+fn default_library() -> PathBuf {
+    if let Some(v) = env_nonempty("MR_LIBRARY") {
+        return PathBuf::from(v);
+    }
+    home_root().join("library")
 }
 
 fn config_dir() -> PathBuf {
-    if let Ok(v) = env::var("LOCALAPPDATA") {
-        return PathBuf::from(v).join("mahjong-reviewer");
+    let d = home_root();
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn copy_missing_dir(src: &Path, dst: &Path) {
+    let Ok(rd) = fs::read_dir(src) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        if name == "locks" || name == "tmp" || name == "cache" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if p.is_dir() {
+            if fs::create_dir_all(&target).is_ok() {
+                copy_missing_dir(&p, &target);
+            }
+        } else if p.is_file() && !target.exists() {
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&p, &target);
+        }
     }
-    if let Ok(v) = env::var("HOME") {
-        return PathBuf::from(v).join(".local/share/mahjong-reviewer");
+}
+
+pub fn migrate_legacy_home() {
+    let new = home_root();
+    let _ = fs::create_dir_all(&new);
+    #[cfg(windows)]
+    let olds: Vec<PathBuf> = env_nonempty("LOCALAPPDATA")
+        .map(|v| vec![PathBuf::from(v).join("mahjong-reviewer")])
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let olds: Vec<PathBuf> = env_nonempty("HOME")
+        .map(|v| vec![PathBuf::from(&v).join(".local/share/mahjong-reviewer")])
+        .unwrap_or_default();
+    for old in olds {
+        if old == new || !old.is_dir() {
+            continue;
+        }
+        copy_missing_dir(&old, &new);
+        #[cfg(not(windows))]
+        {
+            if let Some(h) = env_nonempty("HOME") {
+                let old_cfg = PathBuf::from(&h).join(".config/mahjong-reviewer/settings.ini");
+                let new_cfg = new.join("settings.ini");
+                if old_cfg.is_file() && !new_cfg.exists() {
+                    let _ = fs::copy(&old_cfg, &new_cfg);
+                }
+            }
+        }
     }
-    PathBuf::from(".")
 }
 
 fn clean_token(s: &str) -> String {
@@ -123,8 +197,10 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
     let mut end_ms = now_ms;
     let mut uuids: Vec<String> = Vec::new();
     let mut pages = 0usize;
+    log_stage("amae", &format!("Запрос списка игр игрока {player_id}…"));
     while uuids.len() < limit && end_ms > earliest_ms && pages < 100 {
         pages += 1;
+        log_stage("amae", &format!("Страница {pages}…"));
         let path = format!(
             "/api/v2/pl4/player_records/{player_id}/{end_ms}/{earliest_ms}?limit=100&mode=8.9.11.12.15.16&descending=true"
         );
@@ -147,6 +223,7 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
                         break;
                     }
                     if body.contains("x-cap-token-required") || status == 429 {
+                        log_stage("amae", "HTTP 429: требуется CAP-токен amae-koromo");
                         return Err(
                             "amae-koromo требует CAP-токен (HTTP 429). Откройте страницу игрока \
                              в браузере и скопируйте заголовок Authorization: Bearer … из запроса \
@@ -180,8 +257,9 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
         let mut last_start: Option<u64> = None;
         for item in items {
             if let Some(u) = item.get("uuid").and_then(|v| v.as_str()) {
-                if !u.is_empty() && !uuids.iter().any(|x| x == u) {
-                    uuids.push(u.to_string());
+                let u = u.to_lowercase();
+                if !u.is_empty() && !uuids.iter().any(|x| x == &u) {
+                    uuids.push(u);
                     if uuids.len() >= limit {
                         break;
                     }
@@ -194,6 +272,7 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
                 });
             }
         }
+        log_stage("amae", &format!("Страница {pages}: получено игр — {}", items.len()));
         let Some(st) = last_start else { break };
         let next_end = st.saturating_mul(1000).saturating_sub(1);
         if next_end >= end_ms || items.len() < 100 {
@@ -237,11 +316,11 @@ fn extract_uuid(input: &str) -> Option<String> {
             .unwrap_or(rest.len());
         let val = &rest[..end];
         let uuid = val.split('_').next().unwrap_or(val);
-        return if uuid.is_empty() { None } else { Some(uuid.to_string()) };
+        return if uuid.is_empty() { None } else { Some(uuid.to_lowercase()) };
     }
     // Raw UUID (e.g. 261220-d28d2f02-...).
     if s.len() >= 20 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && s.contains('-') {
-        return Some(s.to_string());
+        return Some(s.to_lowercase());
     }
     None
 }
@@ -264,7 +343,13 @@ fn collect_inputs(args: &[String]) -> Result<Vec<String>, String> {
         }
     }
     out.dedup();
-    Ok(out)
+    let mut uniq = Vec::new();
+    for u in out {
+        if !uniq.contains(&u) {
+            uniq.push(u);
+        }
+    }
+    Ok(uniq)
 }
 
 fn login_gateway(token: &str, uid: &str, device: &str) -> Result<ws::Gateway, String> {
@@ -284,6 +369,17 @@ fn login_gateway(token: &str, uid: &str, device: &str) -> Result<ws::Gateway, St
     ))
 }
 
+fn existing_rounds(path: &Path) -> Option<usize> {
+    let text = fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let arr = v.get("log")?.as_array()?;
+    if arr.is_empty() {
+        None
+    } else {
+        Some(arr.len())
+    }
+}
+
 fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut token_arg: Option<String> = None;
     let mut uid_arg: Option<String> = None;
@@ -292,6 +388,8 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut library_arg: Option<String> = None;
     let mut list_mode = false;
     let mut json_mode = false;
+    let mut force = false;
+    let mut proxy_arg: Option<String> = None;
     let mut amae_player: Option<String> = None;
     let mut amae_token_arg: Option<String> = None;
     let mut count: usize = 20;
@@ -319,12 +417,20 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 library_arg = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--proxy" if i + 1 < args.len() => {
+                proxy_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--list" => {
                 list_mode = true;
                 i += 1;
             }
             "--json" => {
                 json_mode = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
                 i += 1;
             }
             "--count" if i + 1 < args.len() => {
@@ -352,12 +458,15 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let token = read_token(token_arg.as_deref())?;
-    let uid = read_uid(uid_arg.as_deref())?;
-    let device = read_device(device_arg.as_deref())?;
-    let mut gw = login_gateway(&token, &uid, &device)?;
+    if let Some(p) = proxy_arg {
+        env::set_var("MR_PROXY", p);
+    }
 
     if list_mode {
+        let token = read_token(token_arg.as_deref())?;
+        let uid = read_uid(uid_arg.as_deref())?;
+        let device = read_device(device_arg.as_deref())?;
+        let mut gw = login_gateway(&token, &uid, &device)?;
         let list = gw.fetch_own_record_list(count)?;
         for (uuid, start, end, mode) in list {
             let date = converter::format_timestamp(end);
@@ -371,73 +480,35 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         let amae_token = read_amae_token(amae_token_arg.as_deref());
         let from_amae = amae_player_uuids(pid.trim(), &amae_token, count.max(1))?;
         if json_mode {
-            println!(
-                "{}",
-                serde_json::json!({"event":"amae","player": pid, "games": from_amae.len()})
-            );
+            emit_json(json!({"event":"amae","player": pid, "games": from_amae.len()}));
         } else {
             eprintln!("amae-koromo: найдено игр — {}", from_amae.len());
         }
         for u in from_amae {
+            let u = u.to_lowercase();
             if !uuids.iter().any(|x| x == &u) {
                 uuids.push(u);
             }
         }
     }
     if uuids.is_empty() {
-        return Err("укажите ссылку/UUID реплея, файл со ссылками или --amae-player".into());
+        return Err(
+            "укажите ссылку/UUID реплея, файл со ссылками или --amae-player".into(),
+        );
     }
     let lib = library_arg.map(PathBuf::from).unwrap_or_else(default_library);
     let logs_dir = lib.join("logs");
     fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
-    let mut failures = 0;
-    let mut saved = 0;
+
     if json_mode {
-        println!(
-            "{}",
-            serde_json::json!({"event":"start","total": uuids.len()})
-        );
+        emit_json(json!({"event":"start","total": uuids.len()}));
     }
+    let mut gw: Option<ws::Gateway> = None;
+    let mut failures = 0usize;
+    let mut saved = 0usize;
+    let mut skipped = 0usize;
+    let mut network_count = 0usize;
     for (idx, uuid) in uuids.iter().enumerate() {
-        if idx > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-        }
-        if json_mode {
-            println!(
-                "{}",
-                serde_json::json!({"event":"downloading","uuid": uuid, "index": idx + 1, "total": uuids.len()})
-            );
-        }
-        let (head, body) = match gw.fetch_game_record(uuid) {
-            Ok(v) => v,
-            Err(e) => {
-                failures += 1;
-                if json_mode {
-                    println!(
-                        "{}",
-                        serde_json::json!({"event":"error","uuid": uuid, "error": e})
-                    );
-                } else {
-                    eprintln!("{uuid}: {e}");
-                }
-                continue;
-            }
-        };
-        let converted = match converter::convert(&head, &body) {
-            Ok(v) => v,
-            Err(e) => {
-                failures += 1;
-                if json_mode {
-                    println!(
-                        "{}",
-                        serde_json::json!({"event":"error","uuid": uuid, "error": e})
-                    );
-                } else {
-                    eprintln!("{uuid}: {e}");
-                }
-                continue;
-            }
-        };
         let path = if uuids.len() == 1 {
             if let Some(o) = &out_arg {
                 PathBuf::from(o)
@@ -447,35 +518,98 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         } else {
             logs_dir.join(format!("majsoul-{uuid}.tenhou.json"))
         };
+        if !force {
+            if let Some(rounds) = existing_rounds(&path) {
+                skipped += 1;
+                if json_mode {
+                    emit_json(json!({
+                        "event":"skipped","uuid": uuid,"file": path.to_string_lossy(),
+                        "rounds": rounds, "reason":"already_downloaded"
+                    }));
+                } else {
+                    println!("{} ({} раздач, уже скачан)", path.display(), rounds);
+                }
+                log_stage("skip", &format!("Уже скачан: {uuid}"));
+                continue;
+            }
+        }
+        if network_count > 0 {
+            log_stage("pause", "Пауза 0.9 с");
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
+        if gw.is_none() {
+            let token = read_token(token_arg.as_deref())?;
+            let uid = read_uid(uid_arg.as_deref())?;
+            let device = read_device(device_arg.as_deref())?;
+            gw = Some(login_gateway(&token, &uid, &device)?);
+        }
+        if json_mode {
+            emit_json(json!({
+                "event":"downloading","uuid": uuid, "index": idx + 1, "total": uuids.len()
+            }));
+        }
+        let (head, body) = match gw.as_mut().unwrap().fetch_game_record(uuid) {
+            Ok(v) => v,
+            Err(e) => {
+                failures += 1;
+                if json_mode {
+                    emit_json(json!({"event":"error","uuid": uuid, "error": e}));
+                } else {
+                    eprintln!("{uuid}: {e}");
+                }
+                continue;
+            }
+        };
+        log_stage("convert", "Конвертация в tenhou.net/6…");
+        let converted = match converter::convert(&head, &body) {
+            Ok(v) => v,
+            Err(e) => {
+                failures += 1;
+                if json_mode {
+                    emit_json(json!({"event":"error","uuid": uuid, "error": e}));
+                } else {
+                    eprintln!("{uuid}: {e}");
+                }
+                continue;
+            }
+        };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
             }
         }
         let text = serde_json::to_string_pretty(&converted).map_err(|e| e.to_string())?;
-        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = fs::write(&path, text) {
+            failures += 1;
+            let msg = format!("{}: {e}", path.display());
+            if json_mode {
+                emit_json(json!({"event":"error","uuid": uuid, "error": msg}));
+            } else {
+                eprintln!("{uuid}: {msg}");
+            }
+            continue;
+        }
         let rounds = converted["log"].as_array().map(|a| a.len()).unwrap_or(0);
         saved += 1;
+        network_count += 1;
+        log_stage(
+            "save",
+            &format!("Сохранено: {} ({} раздач)", path.display(), rounds),
+        );
         if json_mode {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event":"saved","file": path.to_string_lossy(),
-                    "uuid": uuid, "rounds": rounds
-                })
-            );
+            emit_json(json!({
+                "event":"saved","file": path.to_string_lossy(),
+                "uuid": uuid, "rounds": rounds
+            }));
         } else {
             println!("{} ({} раздач)", path.display(), rounds);
         }
     }
     if json_mode {
-        println!(
-            "{}",
-            serde_json::json!({
-                "event":"summary","total": uuids.len(),
-                "saved": saved, "errors": failures
-            })
-        );
+        emit_json(json!({
+            "event":"summary","total": uuids.len(),
+            "saved": saved, "skipped": skipped, "errors": failures
+        }));
     }
     if failures > 0 {
         return Err(format!("не удалось скачать {failures} из {}", uuids.len()));
@@ -485,21 +619,23 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     eprintln!("usage:");
-    eprintln!("  mr-fetch majsoul [--token FILE] [--uid UID] [--out FILE] [--library DIR] URL|UUID|FILE...");
+    eprintln!("  mr-fetch majsoul [--token FILE] [--uid UID] [--out FILE] [--library DIR] [--proxy URL] [--force] URL|UUID|FILE...");
     eprintln!("  mr-fetch majsoul --amae-player ID [--count N] [--amae-token TOKEN] [--library DIR]");
     eprintln!("  mr-fetch majsoul --list [--count N]");
 }
 
 fn main() {
+    migrate_legacy_home();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] != "majsoul" {
         usage();
         std::process::exit(2);
     }
     let json_mode = args.iter().any(|a| a == "--json");
+    JSON_MODE.store(json_mode, Ordering::Relaxed);
     if let Err(e) = run_majsoul(&args[1..]) {
         if json_mode {
-            println!("{}", serde_json::json!({"event":"error","error": e}));
+            emit_json(json!({"event":"error","error": e}));
         } else {
             eprintln!("mr-fetch: {e}");
         }

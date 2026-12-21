@@ -24,6 +24,71 @@
 
 namespace {
 
+std::string app_home() {
+    const char *env = g_getenv("MR_HOME");
+    std::string base;
+    if (env && *env) {
+        base = env;
+    } else {
+        base = std::string(g_get_home_dir()) + "/mahjong-reviewer";
+    }
+    while (base.size() > 1 && (base.back() == '/' || base.back() == '\\'))
+        base.pop_back();
+    g_mkdir_with_parents(base.c_str(), 0700);
+    return base;
+}
+
+void copy_missing_dir_fs(const std::string &src, const std::string &dst) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(src, ec)) return;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             src, std::filesystem::directory_options::skip_permission_denied,
+             ec);
+         it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        std::string name = it->path().filename().string();
+        if (name == "locks" || name == "tmp" || name == "cache") continue;
+        if (it->path().parent_path().filename() == "locks") continue;
+        if (name == "gui-debug.log" || name == "settings.ini.bak") continue;
+        if (!it->is_regular_file(ec)) continue;
+        auto rel = std::filesystem::relative(it->path(), src, ec);
+        if (ec) continue;
+        auto target = std::filesystem::path(dst) / rel;
+        if (std::filesystem::exists(target, ec)) continue;
+        std::error_code ec2;
+        std::filesystem::create_directories(target.parent_path(), ec2);
+        std::filesystem::copy_file(it->path(), target,
+                                   std::filesystem::copy_options::skip_existing,
+                                   ec2);
+    }
+}
+
+void migrate_legacy_home() {
+    std::string dst = app_home();
+    std::vector<std::string> olds;
+#ifdef G_OS_WIN32
+    if (const char *local = g_getenv("LOCALAPPDATA")) {
+        olds.push_back(std::string(local) + "/mahjong-reviewer");
+    }
+#else
+    std::string home = g_get_home_dir();
+    olds.push_back(home + "/.local/share/mahjong-reviewer");
+#endif
+    for (const auto &old : olds) {
+        if (old == dst) continue;
+        copy_missing_dir_fs(old, dst);
+#ifndef G_OS_WIN32
+        std::string old_cfg = home + "/.config/mahjong-reviewer/settings.ini";
+        std::string new_cfg = dst + "/settings.ini";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(old_cfg, ec) &&
+            !std::filesystem::exists(new_cfg, ec))
+            std::filesystem::copy_file(old_cfg, new_cfg,
+                                       std::filesystem::copy_options::none, ec);
+#endif
+    }
+}
+
 std::string batch_kyoku_label(int kyoku) {
     static const char winds[] = "ESWN";
     if (kyoku < 0) kyoku = 0;
@@ -126,7 +191,7 @@ void kill_process_tree(pid_t pid) {
 void dbg(const std::string &msg) {
     static int enabled = g_getenv("MR_DEBUG") ? 1 : 0;
     if (!enabled) return;
-    std::string dir = std::string(g_get_user_config_dir()) + "/mahjong-reviewer";
+    std::string dir = app_home() + "/cache";
     g_mkdir_with_parents(dir.c_str(), 0700);
     std::ofstream f(dir + "/gui-debug.log", std::ios::app);
     f << g_get_real_time() / 1000 << " " << msg << "\n";
@@ -262,9 +327,7 @@ std::string default_tactics() {
 }
 
 std::string settings_path() {
-    std::string dir = std::string(g_get_user_config_dir()) + "/mahjong-reviewer";
-    g_mkdir_with_parents(dir.c_str(), 0700);
-    return dir + "/settings.ini";
+    return app_home() + "/settings.ini";
 }
 
 std::string default_mr_import() {
@@ -316,9 +379,10 @@ std::string default_mr_fetch() {
 }
 
 std::string default_library_dir() {
-    const char *local = g_getenv("LOCALAPPDATA");
-    std::string base = local ? local : g_get_home_dir();
-    return base + "/mahjong-reviewer/library";
+    if (const char *lib = g_getenv("MR_LIBRARY")) {
+        if (*lib) return lib;
+    }
+    return app_home() + "/library";
 }
 
 bool run_capture(const std::vector<std::string> &args, std::string &out,
@@ -443,6 +507,7 @@ void browse_for_entry(GtkButton *, gpointer entry_ptr) {
 } // namespace
 
 App::App() {
+    migrate_legacy_home();
     if (g_getenv("MR_DEBUG")) g_log_set_default_handler(log_handler, nullptr);
     build_ui();
     load_settings();
@@ -741,6 +806,20 @@ void App::build_batch_page() {
     gtk_container_add(GTK_CONTAINER(scroll), batch_store_view_);
     gtk_box_pack_start(GTK_BOX(batch_page_), scroll, TRUE, TRUE, 0);
 
+    GtkWidget *log_scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(log_scroll),
+                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(log_scroll, -1, 110);
+    batch_log_view_ = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(batch_log_view_), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(batch_log_view_), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(batch_log_view_), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(batch_log_view_), 4);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(batch_log_view_), 3);
+    batch_log_buffer_ = gtk_text_view_get_buffer(GTK_TEXT_VIEW(batch_log_view_));
+    gtk_container_add(GTK_CONTAINER(log_scroll), batch_log_view_);
+    gtk_box_pack_start(GTK_BOX(batch_page_), log_scroll, FALSE, FALSE, 0);
+
     gtk_stack_add_named(GTK_STACK(stack_), batch_page_, "batch");
 }
 
@@ -875,6 +954,18 @@ void App::load_settings() {
             player_name_ = trimmed(v);
             g_free(v);
         }
+        v = g_key_file_get_string(kf, "options", "proxy", nullptr);
+        if (v) {
+            proxy_ = trimmed(v);
+            g_free(v);
+        }
+        v = g_key_file_get_string(kf, "options", "amae_player", nullptr);
+        if (v) {
+            amae_player_ = trimmed(v);
+            g_free(v);
+        }
+        gint ad = g_key_file_get_integer(kf, "options", "amae_depth", nullptr);
+        if (ad > 0) amae_depth_ = ad;
         win_width_ = g_key_file_get_integer(kf, "window", "width", nullptr);
         win_height_ = g_key_file_get_integer(kf, "window", "height", nullptr);
         if (win_width_ < 600) win_width_ = 1180;
@@ -911,6 +1002,9 @@ void App::save_settings() {
     g_key_file_set_integer(kf, "options", "parallel_jobs", parallel_jobs_);
     g_key_file_set_boolean(kf, "options", "large_tiles", large_tiles_);
     g_key_file_set_string(kf, "options", "player_name", player_name_.c_str());
+    g_key_file_set_string(kf, "options", "proxy", proxy_.c_str());
+    g_key_file_set_string(kf, "options", "amae_player", amae_player_.c_str());
+    g_key_file_set_integer(kf, "options", "amae_depth", amae_depth_);
     g_key_file_set_integer(kf, "window", "width", win_width_);
     g_key_file_set_integer(kf, "window", "height", win_height_);
     for (size_t i = 0; i < recent_.size() && i < 8; i++) {
@@ -929,7 +1023,7 @@ void App::open_settings_dialog() {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "Настройки", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
         "Отмена", GTK_RESPONSE_CANCEL, "Сохранить", GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 780, 300);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 820, 360);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
@@ -990,6 +1084,18 @@ void App::open_settings_dialog() {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large), large_tiles_);
     gtk_grid_attach(GTK_GRID(grid), large, 1, 6, 2, 1);
 
+    GtkWidget *proxyl = gtk_label_new("Прокси:");
+    gtk_label_set_xalign(GTK_LABEL(proxyl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), proxyl, 0, 7, 1, 1);
+    GtkWidget *proxy = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(proxy),
+                                   "http://user:pass@host:port (пусто — env/системный)");
+    gtk_entry_set_text(GTK_ENTRY(proxy), proxy_.c_str());
+    gtk_widget_set_tooltip_text(
+        proxy, "Прокси для скачивания из Mahjong Soul; пусто — HTTPS_PROXY/proxy.txt");
+    gtk_widget_set_hexpand(proxy, TRUE);
+    gtk_grid_attach(GTK_GRID(grid), proxy, 1, 7, 2, 1);
+
     GtkWidget *nl = gtk_label_new("Ваш ник в игре:");
     gtk_label_set_xalign(GTK_LABEL(nl), 0.0);
     gtk_grid_attach(GTK_GRID(grid), nl, 0, 4, 1, 1);
@@ -1016,6 +1122,7 @@ void App::open_settings_dialog() {
         large_tiles_ = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(large));
         tile_set_large(large_tiles_);
         player_name_ = trimmed(gtk_entry_get_text(GTK_ENTRY(nick)));
+        proxy_ = trimmed(gtk_entry_get_text(GTK_ENTRY(proxy)));
         select_player_by_name();
         if (has_report_) report_view_->set_report(last_report_);
         save_settings();
@@ -1071,6 +1178,37 @@ void App::show_stats() {
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, TRUE);
     gtk_label_set_text(GTK_LABEL(top_title_), "Статистика");
+}
+
+void App::batch_log_clear() {
+    if (batch_log_buffer_)
+        gtk_text_buffer_set_text(batch_log_buffer_, "", 0);
+}
+
+void App::batch_log_append(const std::string &text) {
+    if (!batch_log_buffer_ || !batch_log_view_) return;
+    time_t now = time(nullptr);
+    struct tm lt;
+#ifdef G_OS_WIN32
+    localtime_s(&lt, &now);
+#else
+    localtime_r(&now, &lt);
+#endif
+    char ts[16];
+    std::strftime(ts, sizeof(ts), "%H:%M:%S", &lt);
+    std::string line = std::string("[") + ts + "] " + text + "\n";
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(batch_log_buffer_, &end);
+    gtk_text_buffer_insert(batch_log_buffer_, &end, line.c_str(), -1);
+    if (gtk_text_buffer_get_line_count(batch_log_buffer_) > 400) {
+        GtkTextIter start, cut;
+        gtk_text_buffer_get_start_iter(batch_log_buffer_, &start);
+        gtk_text_buffer_get_iter_at_line(batch_log_buffer_, &cut, 100);
+        gtk_text_buffer_delete(batch_log_buffer_, &start, &cut);
+    }
+    gtk_text_buffer_get_end_iter(batch_log_buffer_, &end);
+    gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(batch_log_view_), &end, 0.0, FALSE,
+                                 0.0, 0.0);
 }
 
 void App::append_batch_row(const std::string &path) {
@@ -2070,8 +2208,7 @@ void App::handle_html_file(const std::string &path) {
         return;
     }
 
-    std::string cache_dir = std::string(g_get_user_cache_dir()) +
-                            "/mahjong-reviewer/logs";
+    std::string cache_dir = app_home() + "/cache/logs";
     g_mkdir_with_parents(cache_dir.c_str(), 0700);
     char name[64];
     g_snprintf(name, sizeof(name), "html-%lld.tenhou.json",
@@ -2362,7 +2499,7 @@ void App::start_review() {
     int threads = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(threads_spin_));
     save_settings();
 
-    std::string cache_dir = std::string(g_get_user_cache_dir()) + "/mahjong-reviewer";
+    std::string cache_dir = app_home() + "/cache";
     g_mkdir_with_parents(cache_dir.c_str(), 0700);
     char name[64];
     g_snprintf(name, sizeof(name), "report-%lld.json",
@@ -2601,12 +2738,14 @@ void App::open_majsoul_dialog() {
     gtk_widget_set_hexpand(amae_entry, TRUE);
     gtk_widget_set_tooltip_text(amae_entry,
                                 "Список последних игр через индекс amae-koromo.sapk.ch");
+    gtk_entry_set_text(GTK_ENTRY(amae_entry), amae_player_.c_str());
     gtk_grid_attach(GTK_GRID(amae_grid), amae_entry, 1, 0, 1, 1);
     GtkWidget *depth_lbl = gtk_label_new("Глубина (последних игр):");
     gtk_label_set_xalign(GTK_LABEL(depth_lbl), 0.0);
     gtk_grid_attach(GTK_GRID(amae_grid), depth_lbl, 0, 1, 1, 1);
     GtkWidget *depth_spin = gtk_spin_button_new_with_range(1, 500, 1);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(depth_spin), 20);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(depth_spin),
+                              std::clamp(amae_depth_, 1, 500));
     gtk_widget_set_tooltip_text(depth_spin, "Сколько последних игр игрока скачать");
     gtk_grid_attach(GTK_GRID(amae_grid), depth_spin, 1, 1, 1, 1);
     GtkWidget *tok_lbl = gtk_label_new("Токен amae-koromo:");
@@ -2690,6 +2829,16 @@ void App::open_majsoul_dialog() {
             show_error("Укажите ссылку/UUID, файл или ID игрока amae-koromo.");
             return;
         }
+        bool settings_changed = false;
+        if (!amae_id.empty() && amae_id != amae_player_) {
+            amae_player_ = amae_id;
+            settings_changed = true;
+        }
+        if (depth != amae_depth_) {
+            amae_depth_ = depth;
+            settings_changed = true;
+        }
+        if (settings_changed) save_settings();
         gtk_widget_destroy(dialog);
         start_majsoul_fetch(links, amae_id, depth, amae_token);
         return;
@@ -2725,6 +2874,11 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     GSubprocessLauncher *launcher =
         g_subprocess_launcher_new((GSubprocessFlags)(
             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE));
+    if (!proxy_.empty()) {
+        g_subprocess_launcher_setenv(launcher, "HTTPS_PROXY", proxy_.c_str(), TRUE);
+        g_subprocess_launcher_setenv(launcher, "HTTP_PROXY", proxy_.c_str(), TRUE);
+        g_subprocess_launcher_setenv(launcher, "MR_PROXY", proxy_.c_str(), TRUE);
+    }
     majsoul_proc_ = g_subprocess_launcher_spawnv(launcher, argv.data(), &err);
     g_object_unref(launcher);
     if (!majsoul_proc_) {
@@ -2734,14 +2888,22 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
         return;
     }
     majsoul_added_ = 0;
+    majsoul_skipped_ = 0;
     majsoul_error_.clear();
+    majsoul_status_ = "Скачивание из Mahjong Soul…";
+    majsoul_start_us_ = g_get_monotonic_time();
     majsoul_total_ =
         !links.empty() ? links.size() : (size_t)(depth > 0 ? depth : 20);
     gtk_widget_set_sensitive(batch_start_button_, FALSE);
     gtk_widget_set_sensitive(batch_stop_button_, TRUE);
     if (batch_majsoul_button_) gtk_widget_set_sensitive(batch_majsoul_button_, FALSE);
+    batch_log_clear();
+    batch_log_append(amae_player.empty() ? "Запуск mr-fetch…"
+                                         : "Запуск mr-fetch (amae ID " + amae_player + ")…");
     if (batch_label_)
-        gtk_label_set_text(GTK_LABEL(batch_label_), "Скачивание из Mahjong Soul…");
+        gtk_label_set_text(GTK_LABEL(batch_label_), majsoul_status_.c_str());
+    if (majsoul_timer_) g_source_remove(majsoul_timer_);
+    majsoul_timer_ = g_timeout_add(200, on_majsoul_timer, this);
     GInputStream *pipe = g_subprocess_get_stdout_pipe(majsoul_proc_);
     majsoul_stream_ = g_data_input_stream_new(pipe);
     g_data_input_stream_set_newline_type(majsoul_stream_,
@@ -2775,53 +2937,98 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         return;
     }
     std::string event = ev.value("event", "");
+    auto set_status = [&](const std::string &msg) {
+        self->majsoul_status_ = msg;
+        if (self->batch_label_) {
+            long sec = (long)((g_get_monotonic_time() - self->majsoul_start_us_) / 1000000);
+            gtk_label_set_text(GTK_LABEL(self->batch_label_),
+                               (msg + " · " + std::to_string(sec) + " с").c_str());
+        }
+    };
     if (event == "start") {
         self->majsoul_total_ = ev.value("total", (int)self->majsoul_total_);
+    } else if (event == "log") {
+        std::string msg = ev.value("message", "");
+        if (!msg.empty()) {
+            self->batch_log_append(msg);
+            set_status(msg);
+        }
     } else if (event == "amae") {
         int games = ev.value("games", 0);
         if (games > 0) self->majsoul_total_ = (size_t)games;
-        if (self->batch_label_) {
-            std::string msg = games > 0
-                                  ? "amae-koromo: найдено игр: " + std::to_string(games)
-                                  : "amae-koromo: игры не найдены";
-            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
-        }
+        std::string msg = games > 0
+                              ? "amae-koromo: найдено игр — " + std::to_string(games)
+                              : "amae-koromo: игры не найдены";
+        self->batch_log_append(msg);
+        set_status(msg);
     } else if (event == "downloading") {
         int index = ev.value("index", 0);
         int total = ev.value("total", (int)self->majsoul_total_);
         if (total > 0) self->majsoul_total_ = (size_t)total;
         std::string uuid = ev.value("uuid", "");
-        if (self->batch_label_) {
-            std::string msg = "Скачивание " + std::to_string(index) + "/" +
-                              std::to_string(total) + ": " + uuid;
-            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
-        }
+        std::string msg = "Скачивание " + std::to_string(index) + "/" +
+                          std::to_string(total) + ": " + uuid;
+        self->batch_log_append(msg);
+        set_status(msg);
     } else if (event == "saved") {
         std::string path = ev.value("file", "");
+        int rounds = ev.value("rounds", 0);
         if (!path.empty()) {
             self->append_batch_row(path);
             self->majsoul_added_++;
         }
-        if (self->batch_label_) {
-            std::string msg = "Скачано: " + std::to_string(self->majsoul_added_) +
-                              " из " + std::to_string(self->majsoul_total_);
-            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
+        std::string msg = "Сохранён " + base_name(path) + " (" +
+                          std::to_string(rounds) + " раздач)";
+        self->batch_log_append(msg);
+        set_status("Скачано: " + std::to_string(self->majsoul_added_) + " из " +
+                   std::to_string(self->majsoul_total_));
+    } else if (event == "skipped") {
+        std::string path = ev.value("file", "");
+        int rounds = ev.value("rounds", 0);
+        if (!path.empty()) {
+            self->append_batch_row(path);
+            self->majsoul_skipped_++;
         }
+        std::string msg = "Уже скачан: " + base_name(path) + " (" +
+                          std::to_string(rounds) + " раздач)";
+        self->batch_log_append(msg);
+        set_status("Уже было: " + std::to_string(self->majsoul_skipped_));
     } else if (event == "error") {
         std::string e = ev.value("error", "");
         if (self->majsoul_error_.empty()) self->majsoul_error_ = e;
+        self->batch_log_append("Ошибка: " + e);
+        set_status("Ошибка скачивания");
         dbg("majsoul fetch error: " + e);
     } else if (event == "summary") {
         int saved = ev.value("saved", 0);
+        int skipped = ev.value("skipped", 0);
         int errors = ev.value("errors", 0);
-        if (self->batch_label_) {
-            std::string msg = "Скачано: " + std::to_string(saved) +
-                              (errors > 0 ? ", ошибок: " + std::to_string(errors) : "");
-            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
-        }
+        std::string msg = "Готово: скачано " + std::to_string(saved) +
+                          ", уже было " + std::to_string(skipped) +
+                          (errors > 0 ? ", ошибок " + std::to_string(errors) : "");
+        self->batch_log_append(msg);
+        set_status(msg);
     }
     g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
                                         on_majsoul_stdout, self);
+}
+
+gboolean App::on_majsoul_timer(gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self->majsoul_proc_) {
+        self->majsoul_timer_ = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (self->batch_progress_)
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(self->batch_progress_));
+    if (self->batch_label_) {
+        long sec = (long)((g_get_monotonic_time() - self->majsoul_start_us_) / 1000000);
+        std::string msg = self->majsoul_status_.empty() ? "Скачивание…"
+                                                        : self->majsoul_status_;
+        gtk_label_set_text(GTK_LABEL(self->batch_label_),
+                           (msg + " · " + std::to_string(sec) + " с").c_str());
+    }
+    return G_SOURCE_CONTINUE;
 }
 
 void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
@@ -2830,6 +3037,10 @@ void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
     GError *err = nullptr;
     g_subprocess_wait_finish(G_SUBPROCESS(source), res, &err);
     if (err) g_error_free(err);
+    if (self->majsoul_timer_) {
+        g_source_remove(self->majsoul_timer_);
+        self->majsoul_timer_ = 0;
+    }
     if (self->majsoul_stream_) {
         g_object_unref(self->majsoul_stream_);
         self->majsoul_stream_ = nullptr;
@@ -2842,11 +3053,24 @@ void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
     gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
     if (self->batch_majsoul_button_)
         gtk_widget_set_sensitive(self->batch_majsoul_button_, TRUE);
-    if (self->majsoul_added_ == 0 && !self->majsoul_error_.empty()) {
-        self->show_error("Не удалось скачать игры:\n\n" + self->majsoul_error_);
+    if (self->batch_label_ && !self->majsoul_status_.empty())
+        gtk_label_set_text(GTK_LABEL(self->batch_label_),
+                           self->majsoul_status_.c_str());
+    self->batch_refresh_progress();
+    if (self->majsoul_added_ + self->majsoul_skipped_ == 0 &&
+        !self->majsoul_error_.empty()) {
+        std::string err = self->majsoul_error_;
+        if (err.find("10060") != std::string::npos ||
+            err.find("407") != std::string::npos ||
+            err.find("connect") != std::string::npos ||
+            err.find("подключиться") != std::string::npos) {
+            err += "\n\nПроверьте прокси в Настройках (Настройки → Прокси) "
+                   "или в файле proxy.txt.";
+        }
+        self->show_error("Не удалось скачать игры:\n\n" + err);
         return;
     }
-    if (self->majsoul_added_ > 0) {
+    if (self->majsoul_added_ + self->majsoul_skipped_ > 0) {
         g_timeout_add(
             250,
             [](gpointer p) -> gboolean {

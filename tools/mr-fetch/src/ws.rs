@@ -44,14 +44,56 @@ fn parse_proxy(raw: &str) -> Option<ProxyInfo> {
     Some(ProxyInfo { host, port, auth })
 }
 
+fn home_proxy_file() -> Option<String> {
+    let mut bases = Vec::new();
+    if let Ok(v) = std::env::var("MR_HOME") {
+        if !v.trim().is_empty() {
+            bases.push(std::path::PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("USERPROFILE") {
+        if !v.trim().is_empty() {
+            bases.push(std::path::PathBuf::from(v).join("mahjong-reviewer"));
+        }
+    }
+    if let Ok(v) = std::env::var("HOME") {
+        if !v.trim().is_empty() {
+            bases.push(std::path::PathBuf::from(v).join("mahjong-reviewer"));
+        }
+    }
+    for base in bases {
+        let p = base.join("proxy.txt");
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            let t = s.trim().trim_start_matches('\u{feff}').trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn env_proxy() -> Option<ProxyInfo> {
-    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+    for key in [
+        "MR_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
         if let Ok(v) = std::env::var(key) {
             if !v.trim().is_empty() {
                 if let Some(p) = parse_proxy(&v) {
                     return Some(p);
                 }
             }
+        }
+    }
+    if let Some(v) = home_proxy_file() {
+        if let Some(p) = parse_proxy(&v) {
+            return Some(p);
         }
     }
     None
@@ -222,6 +264,7 @@ pub fn https_get(host: &str, path: &str, headers: &[(&str, String)]) -> Result<(
 
 /// Exchanges the Yostar account token for a short-lived Majsoul login code.
 fn yostar_quick_login(account_token: &str, uid: &str, device_id: &str) -> Result<String, String> {
+    crate::log_stage("login", "Yostar quick-login…");
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -257,6 +300,7 @@ fn yostar_quick_login(account_token: &str, uid: &str, device_id: &str) -> Result
         let msg = v["Msg"].as_str().unwrap_or("");
         return Err(format!("quick-login failed: {msg}"));
     }
+    crate::log_stage("login", "Yostar quick-login OK");
     Ok(code.to_string())
 }
 
@@ -268,6 +312,7 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn connect(host: &str) -> Result<Self, String> {
+        crate::log_stage("gateway", &format!("Подключение к {host}…"));
         let mut stream = connect_tls(host, 443)?;
         let mut key_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut key_bytes);
@@ -300,6 +345,7 @@ impl Gateway {
         if !status.contains(" 101") {
             return Err(format!("ws handshake failed: {status}"));
         }
+        crate::log_stage("gateway", &format!("WebSocket подключён: {host}"));
         Ok(Self {
             stream,
             host: host.to_string(),
@@ -439,6 +485,7 @@ impl Gateway {
     }
 
     fn request_connection(&mut self, route_type: u32, route_id: &str) -> Result<(), String> {
+        crate::log_stage("gateway", &format!("requestConnection ({route_id})…"));
         let mut w = pb::Writer::new();
         w.u32(2, route_type);
         w.str(3, route_id);
@@ -471,6 +518,7 @@ impl Gateway {
         let code = yostar_quick_login(yostar_token, yostar_uid, device_id)?;
         self.request_connection(1, &self.route_guess())?;
         self.heartbeat();
+        crate::log_stage("login", "oauth2Auth…");
 
         // oauth2Auth: exchange the short-lived login code for a Majsoul access token.
         let mut w = pb::Writer::new();
@@ -490,6 +538,7 @@ impl Gateway {
         }
 
         // oauth2Check
+        crate::log_stage("login", "oauth2Check…");
         let mut w = pb::Writer::new();
         w.u32(1, OAUTH_TYPE);
         w.str(2, &access_token);
@@ -504,6 +553,7 @@ impl Gateway {
         }
 
         // oauth2Login
+        crate::log_stage("login", "oauth2Login…");
         let mut dev = pb::Writer::new();
         dev.str(1, "pc");
         dev.str(2, "unknown");
@@ -546,6 +596,7 @@ impl Gateway {
 
         // Notify the lobby that the login is complete; the server expects these
         // calls before serving requests such as fetchGameRecord.
+        crate::log_stage("login", "loginBeat / loginSuccess…");
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         let mut contract = String::new();
         for _ in 0..32 {
@@ -556,6 +607,7 @@ impl Gateway {
         w.str(1, &contract);
         let _ = self.call(".lq.Lobby.loginBeat", &w.out);
         let _ = self.call(".lq.Lobby.loginSuccess", &[]);
+        crate::log_stage("login", "Вход выполнен");
         Ok(())
     }
 
@@ -567,20 +619,44 @@ impl Gateway {
         }
     }
 
-    pub fn fetch_game_record(&mut self, game_uuid: &str) -> Result<(Vec<u8>, Vec<u8>), String> {        let mut w = pb::Writer::new();
+    pub fn fetch_game_record(&mut self, game_uuid: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+        crate::log_stage("download", &format!("Запрос записи {game_uuid}…"));
+        let mut w = pb::Writer::new();
         w.str(1, game_uuid);
         w.str(2, CLIENT_VERSION_STRING);
         let (_, data) = self.call(".lq.Lobby.fetchGameRecord", &w.out)?;
         let fields = pb::parse(&data)?;
         let code = pb::error_code(&fields, 1);
         if code != 0 {
-            return Err(format!("fetchGameRecord error {code}"));
+            let mut detail = String::new();
+            if let Ok(Some(err)) = pb::get_msg(&fields, 1) {
+                let msg = pb::get_str(&err, 6);
+                let args = pb::get_str(&err, 7);
+                if !msg.is_empty() {
+                    detail.push_str(&msg);
+                }
+                if !args.is_empty() {
+                    if !detail.is_empty() {
+                        detail.push(' ');
+                    }
+                    detail.push_str(&args);
+                }
+            }
+            return Err(if detail.is_empty() {
+                format!("fetchGameRecord error {code}")
+            } else {
+                format!("fetchGameRecord error {code}: {detail}")
+            });
         }
         let head = pb::get_bytes(&fields, 3).unwrap_or(&[]).to_vec();
         let body = pb::get_bytes(&fields, 4).unwrap_or(&[]).to_vec();
         if head.is_empty() || body.is_empty() {
             return Err("fetchGameRecord: empty reply".into());
         }
+        crate::log_stage(
+            "download",
+            &format!("Получена запись ({} КБ)", (head.len() + body.len() + 1023) / 1024),
+        );
         Ok((head, body))
     }
 

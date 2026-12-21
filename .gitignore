@@ -25,3 +25,11 @@
 # Misc
 *.log
 *.tmp
+
+# Local app data / secrets
+/links.txt
+/amae-token.txt
+/majsoul-token.txt
+/majsoul-uid.txt
+/majsoul-device.txt
+/proxy.txt

@@ -115,6 +115,74 @@ fn find_tactics(cli: Option<&str>) -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_file())
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn home_root() -> PathBuf {
+    if let Some(v) = env_nonempty("MR_HOME") {
+        return PathBuf::from(v);
+    }
+    if let Some(v) = env_nonempty("USERPROFILE") {
+        return PathBuf::from(v).join("mahjong-reviewer");
+    }
+    if let Some(v) = env_nonempty("HOME") {
+        return PathBuf::from(v).join("mahjong-reviewer");
+    }
+    PathBuf::from("mahjong-reviewer")
+}
+
+fn copy_missing_dir(src: &Path, dst: &Path) {
+    let Ok(rd) = fs::read_dir(src) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        if name == "locks" || name == "tmp" || name == "cache" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if p.is_dir() {
+            if fs::create_dir_all(&target).is_ok() {
+                copy_missing_dir(&p, &target);
+            }
+        } else if p.is_file() && !target.exists() {
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&p, &target);
+        }
+    }
+}
+
+pub fn migrate_legacy_home() {
+    let new = home_root();
+    let _ = fs::create_dir_all(&new);
+    #[cfg(windows)]
+    let olds: Vec<PathBuf> = env_nonempty("LOCALAPPDATA")
+        .map(|v| vec![PathBuf::from(v).join("mahjong-reviewer")])
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let olds: Vec<PathBuf> = env_nonempty("HOME")
+        .map(|v| vec![PathBuf::from(&v).join(".local/share/mahjong-reviewer")])
+        .unwrap_or_default();
+    for old in olds {
+        if old == new || !old.is_dir() {
+            continue;
+        }
+        copy_missing_dir(&old, &new);
+        #[cfg(not(windows))]
+        {
+            if let Some(h) = env_nonempty("HOME") {
+                let old_cfg = PathBuf::from(&h).join(".config/mahjong-reviewer/settings.ini");
+                let new_cfg = new.join("settings.ini");
+                if old_cfg.is_file() && !new_cfg.exists() {
+                    let _ = fs::copy(&old_cfg, &new_cfg);
+                }
+            }
+        }
+    }
+}
+
 fn library_dir(cli: Option<&str>) -> PathBuf {
     if let Some(p) = cli {
         return PathBuf::from(p);
@@ -122,13 +190,7 @@ fn library_dir(cli: Option<&str>) -> PathBuf {
     if let Ok(v) = env::var("MR_LIBRARY") {
         return PathBuf::from(v);
     }
-    if let Ok(v) = env::var("LOCALAPPDATA") {
-        return PathBuf::from(v).join("mahjong-reviewer").join("library");
-    }
-    if let Ok(v) = env::var("HOME") {
-        return PathBuf::from(v).join(".local/share/mahjong-reviewer/library");
-    }
-    PathBuf::from("library")
+    home_root().join("library")
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -1726,6 +1788,7 @@ fn usage() {
 }
 
 fn main() {
+    migrate_legacy_home();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         usage();

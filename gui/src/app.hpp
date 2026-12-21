@@ -69,6 +69,8 @@ private:
     bool maybe_use_cache(int player, const std::string &filter,
                          const std::string &tactics);
     void append_batch_row(const std::string &path);
+    void batch_log_clear();
+    void batch_log_append(const std::string &text);
     void add_recent(const std::string &path);
     void rebuild_recent();
 
@@ -102,6 +104,7 @@ private:
     static void on_batch_majsoul(GtkButton *, gpointer);
     static void on_majsoul_stdout(GObject *, GAsyncResult *, gpointer);
     static void on_majsoul_wait(GObject *, GAsyncResult *, gpointer);
+    static gboolean on_majsoul_timer(gpointer);
     static void on_batch_start(GtkButton *, gpointer);
     static void on_batch_stop(GtkButton *, gpointer);
     static void on_batch_stats(GtkButton *, gpointer);
@@ -158,6 +161,8 @@ private:
     GtkWidget *batch_start_button_ = nullptr;
     GtkWidget *batch_stop_button_ = nullptr;
     GtkWidget *batch_majsoul_button_ = nullptr;
+    GtkWidget *batch_log_view_ = nullptr;
+    GtkTextBuffer *batch_log_buffer_ = nullptr;
 
     GtkWidget *stats_page_ = nullptr;
     GtkWidget *stats_summary_ = nullptr;
@@ -175,6 +180,9 @@ private:
     GtkWidget *threads_spin_ = nullptr;
     GtkWidget *parallel_spin_ = nullptr;
     GtkWidget *large_tiles_check_ = nullptr;
+    std::string proxy_;
+    std::string amae_player_;
+    int amae_depth_ = 20;
 
     ReportView *report_view_ = nullptr;
     Report last_report_;
@@ -187,7 +195,11 @@ private:
     GDataInputStream *majsoul_stream_ = nullptr;
     size_t majsoul_added_ = 0;
     size_t majsoul_total_ = 0;
+    size_t majsoul_skipped_ = 0;
     std::string majsoul_error_;
+    std::string majsoul_status_;
+    guint majsoul_timer_ = 0;
+    gint64 majsoul_start_us_ = 0;
     size_t batch_total_ = 0;
     size_t batch_processed_ = 0;
     int batch_active_ = 0;
