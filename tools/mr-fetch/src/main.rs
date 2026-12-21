@@ -402,6 +402,12 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         if idx > 0 {
             std::thread::sleep(std::time::Duration::from_millis(900));
         }
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({"event":"downloading","uuid": uuid, "index": idx + 1, "total": uuids.len()})
+            );
+        }
         let (head, body) = match gw.fetch_game_record(uuid) {
             Ok(v) => v,
             Err(e) => {
@@ -490,8 +496,13 @@ fn main() {
         usage();
         std::process::exit(2);
     }
+    let json_mode = args.iter().any(|a| a == "--json");
     if let Err(e) = run_majsoul(&args[1..]) {
-        eprintln!("mr-fetch: {e}");
+        if json_mode {
+            println!("{}", serde_json::json!({"event":"error","error": e}));
+        } else {
+            eprintln!("mr-fetch: {e}");
+        }
         std::process::exit(1);
     }
 }

@@ -56,7 +56,9 @@ private:
     void batch_start();
     void batch_stop();
     void open_majsoul_dialog();
-    void start_majsoul_fetch(const std::vector<std::string> &links);
+    void start_majsoul_fetch(const std::vector<std::string> &links,
+                             const std::string &amae_player, int depth,
+                             const std::string &amae_token);
     void load_stats();
     void adopt_report();
     int effective_jobs() const;
@@ -185,6 +187,7 @@ private:
     GDataInputStream *majsoul_stream_ = nullptr;
     size_t majsoul_added_ = 0;
     size_t majsoul_total_ = 0;
+    std::string majsoul_error_;
     size_t batch_total_ = 0;
     size_t batch_processed_ = 0;
     int batch_active_ = 0;

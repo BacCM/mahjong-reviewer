@@ -2577,17 +2577,48 @@ void App::open_majsoul_dialog() {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "Скачать из Mahjong Soul", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
         "Отмена", GTK_RESPONSE_CANCEL, "Скачать", GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 620, 320);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 660, 470);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
     gtk_container_add(GTK_CONTAINER(area), box);
     GtkWidget *label = gtk_label_new(
-        "Вставьте ссылки на реплеи (…?paipu=UUID_…) или UUID — по одной на строку.\n"
-        "Нужен токен запасного аккаунта в %LOCALAPPDATA%\\mahjong-reviewer\\majsoul-token.txt");
+        "Вставьте ссылки на реплеи (…?paipu=UUID_…) или UUID — по одной на строку,\n"
+        "либо укажите ID игрока amae-koromo и глубину. Нужен токен запасного аккаунта в\n"
+        "%LOCALAPPDATA%\\mahjong-reviewer\\majsoul-token.txt");
     gtk_label_set_xalign(GTK_LABEL(label), 0.0);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+    GtkWidget *amae_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(amae_grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(amae_grid), 8);
+    GtkWidget *amae_lbl = gtk_label_new("ID игрока amae-koromo:");
+    gtk_label_set_xalign(GTK_LABEL(amae_lbl), 0.0);
+    gtk_grid_attach(GTK_GRID(amae_grid), amae_lbl, 0, 0, 1, 1);
+    GtkWidget *amae_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(amae_entry),
+                                   "необязательно: например 120152999");
+    gtk_widget_set_hexpand(amae_entry, TRUE);
+    gtk_widget_set_tooltip_text(amae_entry,
+                                "Список последних игр через индекс amae-koromo.sapk.ch");
+    gtk_grid_attach(GTK_GRID(amae_grid), amae_entry, 1, 0, 1, 1);
+    GtkWidget *depth_lbl = gtk_label_new("Глубина (последних игр):");
+    gtk_label_set_xalign(GTK_LABEL(depth_lbl), 0.0);
+    gtk_grid_attach(GTK_GRID(amae_grid), depth_lbl, 0, 1, 1, 1);
+    GtkWidget *depth_spin = gtk_spin_button_new_with_range(1, 500, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(depth_spin), 20);
+    gtk_widget_set_tooltip_text(depth_spin, "Сколько последних игр игрока скачать");
+    gtk_grid_attach(GTK_GRID(amae_grid), depth_spin, 1, 1, 1, 1);
+    GtkWidget *tok_lbl = gtk_label_new("Токен amae-koromo:");
+    gtk_label_set_xalign(GTK_LABEL(tok_lbl), 0.0);
+    gtk_grid_attach(GTK_GRID(amae_grid), tok_lbl, 0, 2, 1, 1);
+    GtkWidget *tok_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(
+        GTK_ENTRY(tok_entry),
+        "необязательно; иначе берётся из amae-token.txt");
+    gtk_widget_set_hexpand(tok_entry, TRUE);
+    gtk_grid_attach(GTK_GRID(amae_grid), tok_entry, 1, 2, 1, 1);
+    gtk_box_pack_start(GTK_BOX(box), amae_grid, FALSE, FALSE, 0);
     GtkWidget *file_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *from_file = gtk_button_new_with_label("Из файла…");
     gtk_box_pack_start(GTK_BOX(file_row), from_file, FALSE, FALSE, 0);
@@ -2649,19 +2680,26 @@ void App::open_majsoul_dialog() {
             }
             g_free(text);
         }
-        if (links.empty()) {
+        std::string amae_id = trimmed(gtk_entry_get_text(GTK_ENTRY(amae_entry)));
+        int depth =
+            gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(depth_spin));
+        std::string amae_token =
+            trimmed(gtk_entry_get_text(GTK_ENTRY(tok_entry)));
+        if (links.empty() && amae_id.empty()) {
             gtk_widget_destroy(dialog);
-            show_error("Укажите хотя бы одну ссылку или UUID.");
+            show_error("Укажите ссылку/UUID, файл или ID игрока amae-koromo.");
             return;
         }
         gtk_widget_destroy(dialog);
-        start_majsoul_fetch(links);
+        start_majsoul_fetch(links, amae_id, depth, amae_token);
         return;
     }
     gtk_widget_destroy(dialog);
 }
 
-void App::start_majsoul_fetch(const std::vector<std::string> &links) {
+void App::start_majsoul_fetch(const std::vector<std::string> &links,
+                              const std::string &amae_player, int depth,
+                              const std::string &amae_token) {
     if (majsoul_proc_ || batch_proc_) return;
     std::string cli = default_mr_fetch();
     if (!exists(cli)) {
@@ -2669,6 +2707,16 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links) {
         return;
     }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
+    if (!amae_player.empty()) {
+        args.push_back("--amae-player");
+        args.push_back(amae_player);
+        args.push_back("--count");
+        args.push_back(std::to_string(depth > 0 ? depth : 20));
+    }
+    if (!amae_token.empty()) {
+        args.push_back("--amae-token");
+        args.push_back(amae_token);
+    }
     for (const auto &l : links) args.push_back(l);
     std::vector<const char *> argv;
     for (const auto &a : args) argv.push_back(a.c_str());
@@ -2686,7 +2734,9 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links) {
         return;
     }
     majsoul_added_ = 0;
-    majsoul_total_ = links.size();
+    majsoul_error_.clear();
+    majsoul_total_ =
+        !links.empty() ? links.size() : (size_t)(depth > 0 ? depth : 20);
     gtk_widget_set_sensitive(batch_start_button_, FALSE);
     gtk_widget_set_sensitive(batch_stop_button_, TRUE);
     if (batch_majsoul_button_) gtk_widget_set_sensitive(batch_majsoul_button_, FALSE);
@@ -2727,6 +2777,25 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
     std::string event = ev.value("event", "");
     if (event == "start") {
         self->majsoul_total_ = ev.value("total", (int)self->majsoul_total_);
+    } else if (event == "amae") {
+        int games = ev.value("games", 0);
+        if (games > 0) self->majsoul_total_ = (size_t)games;
+        if (self->batch_label_) {
+            std::string msg = games > 0
+                                  ? "amae-koromo: найдено игр: " + std::to_string(games)
+                                  : "amae-koromo: игры не найдены";
+            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
+        }
+    } else if (event == "downloading") {
+        int index = ev.value("index", 0);
+        int total = ev.value("total", (int)self->majsoul_total_);
+        if (total > 0) self->majsoul_total_ = (size_t)total;
+        std::string uuid = ev.value("uuid", "");
+        if (self->batch_label_) {
+            std::string msg = "Скачивание " + std::to_string(index) + "/" +
+                              std::to_string(total) + ": " + uuid;
+            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
+        }
     } else if (event == "saved") {
         std::string path = ev.value("file", "");
         if (!path.empty()) {
@@ -2740,6 +2809,7 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         }
     } else if (event == "error") {
         std::string e = ev.value("error", "");
+        if (self->majsoul_error_.empty()) self->majsoul_error_ = e;
         dbg("majsoul fetch error: " + e);
     } else if (event == "summary") {
         int saved = ev.value("saved", 0);
@@ -2772,6 +2842,10 @@ void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
     gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
     if (self->batch_majsoul_button_)
         gtk_widget_set_sensitive(self->batch_majsoul_button_, TRUE);
+    if (self->majsoul_added_ == 0 && !self->majsoul_error_.empty()) {
+        self->show_error("Не удалось скачать игры:\n\n" + self->majsoul_error_);
+        return;
+    }
     if (self->majsoul_added_ > 0) {
         g_timeout_add(
             250,
