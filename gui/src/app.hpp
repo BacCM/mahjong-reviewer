@@ -7,7 +7,7 @@
 
 #include "report.hpp"
 
-enum class BackTarget { Home, Stats, Library };
+enum class BackTarget { Home, Stats, Library, Batch };
 
 struct LibraryEntry {
     std::string cache_key;
@@ -49,7 +49,12 @@ public:
 
 private:
     void build_ui();
+    void build_tabbar(GtkWidget *outer);
     void build_topbar(GtkWidget *outer);
+    void set_active_tab(const std::string &name);
+    void switch_tab(const std::string &name);
+    void sync_tab_for_back_target();
+    void show_subbar();
     void build_start_page();
     void build_prepare_page();
     void build_progress_page();
@@ -135,6 +140,7 @@ private:
     static void on_cancel(GtkButton *, gpointer);
     static void on_settings(GtkButton *, gpointer);
     static void on_back(GtkButton *, gpointer);
+    static void on_tab_toggled(GtkToggleButton *, gpointer);
     static void on_window_destroy(GtkWidget *, gpointer);
     static void on_batch_add_files(GtkButton *, gpointer);
     static void on_batch_add_folder(GtkButton *, gpointer);
@@ -176,6 +182,12 @@ private:
     GtkWidget *window_ = nullptr;
     GtkWidget *stack_ = nullptr;
     GtkWidget *topbar_ = nullptr;
+    GtkWidget *tabbar_ = nullptr;
+    GtkWidget *tab_start_ = nullptr;
+    GtkWidget *tab_library_ = nullptr;
+    GtkWidget *tab_stats_ = nullptr;
+    GtkWidget *tab_batch_ = nullptr;
+    bool syncing_tabs_ = false;
     GtkWidget *back_button_ = nullptr;
     GtkWidget *top_title_ = nullptr;
     GtkWidget *settings_button_ = nullptr;

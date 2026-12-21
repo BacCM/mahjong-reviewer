@@ -208,6 +208,11 @@ void log_handler(const gchar *domain, GLogLevelFlags level, const gchar *message
 const char *kCss = R"CSS(
 window { background-color: #f4f3ef; }
 .topbar { background-color: #ffffff; border-bottom: 1px solid #dddbd4; padding: 8px 12px; }
+.tabbar { background-color: #ffffff; border-bottom: 1px solid #dddbd4; padding: 6px 12px; }
+.tab-button { padding: 7px 16px; border-radius: 7px; border: 1px solid transparent; background-image: none; background-color: transparent; box-shadow: none; font-weight: normal; color: #4a4438; }
+.tab-button:hover { background-color: #efece4; }
+.tab-button:checked { background-color: #2f6fd0; color: #ffffff; font-weight: bold; }
+.subbar { background-color: #faf9f5; border-bottom: 1px solid #dddbd4; padding: 6px 12px; }
 .brand { font-size: 22px; font-weight: bold; }
 .subtitle { color: #6b6457; }
 .dropzone { background-color: #ffffff; border: 2px dashed #c9c3b5; border-radius: 12px; padding: 26px; }
@@ -537,12 +542,48 @@ void App::on_window_destroy(GtkWidget *widget, gpointer user_data) {
     gtk_main_quit();
 }
 
+void App::build_tabbar(GtkWidget *outer) {
+    tabbar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_style_context_add_class(gtk_widget_get_style_context(tabbar_), "tabbar");
+    gtk_box_pack_start(GTK_BOX(outer), tabbar_, FALSE, FALSE, 0);
+
+    auto finish_tab = [&](GtkWidget *b, const char *name) {
+        gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(b), FALSE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(b), "tab-button");
+        g_object_set_data(G_OBJECT(b), "tab-name", (gpointer)name);
+        g_signal_connect(b, "toggled", G_CALLBACK(on_tab_toggled), this);
+        gtk_box_pack_start(GTK_BOX(tabbar_), b, FALSE, FALSE, 0);
+        return b;
+    };
+    tab_start_ = gtk_radio_button_new_with_label(nullptr, "Основная");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(tab_start_), TRUE);
+    finish_tab(tab_start_, "start");
+    tab_library_ = finish_tab(
+        gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(tab_start_),
+                                                    "База игр"),
+        "library");
+    tab_stats_ = finish_tab(
+        gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(tab_start_),
+                                                    "Статистика"),
+        "stats");
+    tab_batch_ = finish_tab(
+        gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(tab_start_),
+                                                    "Пакетная обработка"),
+        "batch");
+
+    settings_button_ = gtk_button_new_with_label("⚙");
+    gtk_widget_set_tooltip_text(settings_button_, "Настройки (Ctrl+,)");
+    g_signal_connect(settings_button_, "clicked", G_CALLBACK(on_settings), this);
+    gtk_box_pack_end(GTK_BOX(tabbar_), settings_button_, FALSE, FALSE, 0);
+}
+
 void App::build_topbar(GtkWidget *outer) {
     topbar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_style_context_add_class(gtk_widget_get_style_context(topbar_), "topbar");
+    gtk_style_context_add_class(gtk_widget_get_style_context(topbar_), "subbar");
+    gtk_widget_set_no_show_all(topbar_, TRUE);
     gtk_box_pack_start(GTK_BOX(outer), topbar_, FALSE, FALSE, 0);
 
-    back_button_ = gtk_button_new_with_label("← Логи");
+    back_button_ = gtk_button_new_with_label("← Основная");
     g_signal_connect(back_button_, "clicked", G_CALLBACK(on_back), this);
     gtk_box_pack_start(GTK_BOX(topbar_), back_button_, FALSE, FALSE, 0);
 
@@ -551,11 +592,31 @@ void App::build_topbar(GtkWidget *outer) {
     gtk_label_set_xalign(GTK_LABEL(top_title_), 0.0);
     gtk_widget_set_hexpand(top_title_, TRUE);
     gtk_box_pack_start(GTK_BOX(topbar_), top_title_, TRUE, TRUE, 0);
+}
 
-    settings_button_ = gtk_button_new_with_label("⚙");
-    gtk_widget_set_tooltip_text(settings_button_, "Настройки (Ctrl+,)");
-    g_signal_connect(settings_button_, "clicked", G_CALLBACK(on_settings), this);
-    gtk_box_pack_start(GTK_BOX(topbar_), settings_button_, FALSE, FALSE, 0);
+void App::set_active_tab(const std::string &name) {
+    syncing_tabs_ = true;
+    struct Item { GtkWidget *button; const char *name; } items[] = {
+        {tab_start_, "start"}, {tab_library_, "library"},
+        {tab_stats_, "stats"}, {tab_batch_, "batch"}};
+    for (const auto &it : items) {
+        if (it.button)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(it.button),
+                                         name == it.name);
+    }
+    syncing_tabs_ = false;
+}
+
+void App::switch_tab(const std::string &name) {
+    if (running_) {
+        show_error("Сначала отмените разбор.");
+        sync_tab_for_back_target();
+        return;
+    }
+    if (name == "library") show_library();
+    else if (name == "stats") show_stats();
+    else if (name == "batch") show_batch();
+    else show_start();
 }
 
 void App::build_start_page() {
@@ -592,19 +653,6 @@ void App::build_start_page() {
     gtk_box_pack_start(GTK_BOX(buttons), open_rep, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(drop), buttons, FALSE, FALSE, 0);
 
-    GtkWidget *tools_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_set_halign(tools_row, GTK_ALIGN_CENTER);
-    GtkWidget *batch_btn = gtk_button_new_with_label("Пакетная обработка…");
-    GtkWidget *library_btn = gtk_button_new_with_label("База игр…");
-    GtkWidget *stats_btn = gtk_button_new_with_label("Статистика");
-    g_signal_connect(batch_btn, "clicked", G_CALLBACK(on_open_batch), this);
-    g_signal_connect(library_btn, "clicked", G_CALLBACK(on_open_library), this);
-    g_signal_connect(stats_btn, "clicked", G_CALLBACK(on_open_stats), this);
-    gtk_box_pack_start(GTK_BOX(tools_row), batch_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(tools_row), library_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(tools_row), stats_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(start_page_), tools_row, FALSE, FALSE, 0);
-
     GtkWidget *recent_title = gtk_label_new("Недавние");
     gtk_style_context_add_class(gtk_widget_get_style_context(recent_title),
                                 "section-title");
@@ -621,14 +669,6 @@ void App::build_start_page() {
     gtk_label_set_xalign(GTK_LABEL(note), 0.0);
     gtk_style_context_add_class(gtk_widget_get_style_context(note), "note");
     gtk_box_pack_start(GTK_BOX(start_page_), note, FALSE, FALSE, 0);
-
-    GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_set_halign(bottom, GTK_ALIGN_END);
-    gtk_box_pack_start(GTK_BOX(start_page_), bottom, TRUE, TRUE, 0);
-    GtkWidget *settings = gtk_button_new_with_label("Настройки…");
-    g_signal_connect(settings, "clicked", G_CALLBACK(on_settings), this);
-    gtk_widget_set_valign(settings, GTK_ALIGN_END);
-    gtk_box_pack_start(GTK_BOX(bottom), settings, FALSE, FALSE, 0);
 
     gtk_stack_add_named(GTK_STACK(stack_), start_page_, "start");
 }
@@ -735,13 +775,7 @@ void App::build_progress_page() {
 
 void App::build_batch_page() {
     batch_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(batch_page_), 24);
-
-    GtkWidget *title = gtk_label_new("Пакетная обработка");
-    gtk_style_context_add_class(gtk_widget_get_style_context(title),
-                                "big-title");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(batch_page_), title, FALSE, FALSE, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(batch_page_), 18);
 
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *add_files = gtk_button_new_with_label("Добавить файлы…");
@@ -751,7 +785,6 @@ void App::build_batch_page() {
         gtk_widget_get_style_context(batch_start_button_), "suggested-action");
     batch_stop_button_ = gtk_button_new_with_label("Остановить");
     gtk_widget_set_sensitive(batch_stop_button_, FALSE);
-    GtkWidget *to_stats = gtk_button_new_with_label("Статистика");
     batch_majsoul_button_ = gtk_button_new_with_label("Mahjong Soul…");
     gtk_widget_set_tooltip_text(batch_majsoul_button_,
                                 "Скачать реплеи по ссылкам ?paipu=…");
@@ -764,13 +797,11 @@ void App::build_batch_page() {
                      G_CALLBACK(on_batch_start), this);
     g_signal_connect(batch_stop_button_, "clicked", G_CALLBACK(on_batch_stop),
                      this);
-    g_signal_connect(to_stats, "clicked", G_CALLBACK(on_batch_stats), this);
     gtk_box_pack_start(GTK_BOX(toolbar), add_files, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), add_folder, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), batch_start_button_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), batch_stop_button_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), batch_majsoul_button_, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), to_stats, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(batch_page_), toolbar, FALSE, FALSE, 0);
 
     batch_progress_ = gtk_progress_bar_new();
@@ -828,26 +859,17 @@ void App::build_batch_page() {
 
 void App::build_stats_page() {
     stats_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(stats_page_), 24);
-
-    GtkWidget *title = gtk_label_new("Статистика");
-    gtk_style_context_add_class(gtk_widget_get_style_context(title),
-                                "big-title");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(stats_page_), title, FALSE, FALSE, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(stats_page_), 18);
 
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh = gtk_button_new_with_label("Обновить");
     GtkWidget *open_btn = gtk_button_new_with_label("Открыть анализ");
-    GtkWidget *to_library = gtk_button_new_with_label("База игр…");
     gtk_widget_set_tooltip_text(
         open_btn, "Открыть отчёт выбранной игры (или двойной клик по строке)");
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_stats_refresh), this);
     g_signal_connect(open_btn, "clicked", G_CALLBACK(on_stats_open), this);
-    g_signal_connect(to_library, "clicked", G_CALLBACK(on_open_library), this);
     gtk_box_pack_start(GTK_BOX(toolbar), refresh, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), open_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), to_library, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(stats_page_), toolbar, FALSE, FALSE, 0);
 
     stats_summary_ = gtk_label_new("Нет данных.");
@@ -886,12 +908,7 @@ void App::build_stats_page() {
 
 void App::build_library_page() {
     library_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_container_set_border_width(GTK_CONTAINER(library_page_), 24);
-
-    GtkWidget *title = gtk_label_new("База игр");
-    gtk_style_context_add_class(gtk_widget_get_style_context(title), "big-title");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(library_page_), title, FALSE, FALSE, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(library_page_), 18);
 
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh = gtk_button_new_with_label("Обновить");
@@ -968,6 +985,7 @@ void App::build_ui() {
 
     GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(window_), outer);
+    build_tabbar(outer);
     build_topbar(outer);
 
     stack_ = gtk_stack_new();
@@ -1213,12 +1231,20 @@ void App::open_settings_dialog() {
     gtk_widget_destroy(dialog);
 }
 
+void App::sync_tab_for_back_target() {
+    if (back_target_ == BackTarget::Stats) set_active_tab("stats");
+    else if (back_target_ == BackTarget::Library) set_active_tab("library");
+    else if (back_target_ == BackTarget::Batch) set_active_tab("batch");
+    else set_active_tab("start");
+}
+
 void App::set_back_target(BackTarget target) {
     back_target_ = target;
     if (!back_button_) return;
-    const char *label = "← Логи";
+    const char *label = "← Основная";
     if (target == BackTarget::Stats) label = "← Статистика";
     else if (target == BackTarget::Library) label = "← База игр";
+    else if (target == BackTarget::Batch) label = "← Пакетная обработка";
     gtk_button_set_label(GTK_BUTTON(back_button_), label);
 }
 
@@ -1229,6 +1255,7 @@ BackTarget App::page_origin() const {
             std::string page = name;
             if (page == "stats") return BackTarget::Stats;
             if (page == "library") return BackTarget::Library;
+            if (page == "batch") return BackTarget::Batch;
             if (page == "report" || page == "prepare" || page == "progress")
                 return back_target_;
         }
@@ -1249,11 +1276,23 @@ void App::go_back() {
         show_library();
         return;
     }
+    if (back_target_ == BackTarget::Batch) {
+        show_batch();
+        return;
+    }
     show_start();
+}
+
+void App::show_subbar() {
+    if (!topbar_) return;
+    gtk_widget_show(topbar_);
+    if (back_button_) gtk_widget_show(back_button_);
+    if (top_title_) gtk_widget_show(top_title_);
 }
 
 void App::show_start() {
     set_back_target(BackTarget::Home);
+    set_active_tab("start");
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "start");
     gtk_widget_hide(topbar_);
 }
@@ -1262,7 +1301,8 @@ void App::show_prepare() {
     update_prepare_info();
     std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "prepare");
-    gtk_widget_show(topbar_);
+    sync_tab_for_back_target();
+    show_subbar();
     gtk_widget_set_sensitive(back_button_, TRUE);
     gtk_label_set_text(GTK_LABEL(top_title_),
                        shown.empty() ? "Подготовка"
@@ -1272,7 +1312,8 @@ void App::show_prepare() {
 void App::show_progress() {
     std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "progress");
-    gtk_widget_show(topbar_);
+    sync_tab_for_back_target();
+    show_subbar();
     gtk_widget_set_sensitive(back_button_, FALSE);
     gtk_label_set_text(GTK_LABEL(top_title_),
                        ("Разбор · " + shown).c_str());
@@ -1281,7 +1322,8 @@ void App::show_progress() {
 void App::show_report() {
     std::string shown = display_name_.empty() ? base_name(log_path_) : display_name_;
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "report");
-    gtk_widget_show(topbar_);
+    sync_tab_for_back_target();
+    show_subbar();
     gtk_widget_set_sensitive(back_button_, TRUE);
     gtk_label_set_text(GTK_LABEL(top_title_),
                        shown.empty() ? "Отчёт"
@@ -1290,19 +1332,17 @@ void App::show_report() {
 
 void App::show_batch() {
     set_back_target(BackTarget::Home);
+    set_active_tab("batch");
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "batch");
-    gtk_widget_show(topbar_);
-    gtk_widget_set_sensitive(back_button_, TRUE);
-    gtk_label_set_text(GTK_LABEL(top_title_), "Пакетная обработка");
+    gtk_widget_hide(topbar_);
 }
 
 void App::show_stats() {
     load_stats();
     set_back_target(BackTarget::Home);
+    set_active_tab("stats");
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "stats");
-    gtk_widget_show(topbar_);
-    gtk_widget_set_sensitive(back_button_, TRUE);
-    gtk_label_set_text(GTK_LABEL(top_title_), "Статистика");
+    gtk_widget_hide(topbar_);
 }
 
 void App::batch_log_clear() {
@@ -1850,10 +1890,9 @@ std::string utf8_lower_cpp(const std::string &s) {
 void App::show_library() {
     load_library();
     set_back_target(BackTarget::Home);
+    set_active_tab("library");
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "library");
-    gtk_widget_show(topbar_);
-    gtk_widget_set_sensitive(back_button_, TRUE);
-    gtk_label_set_text(GTK_LABEL(top_title_), "База игр");
+    gtk_widget_hide(topbar_);
 }
 
 void App::load_library() {
@@ -3512,6 +3551,14 @@ void App::on_settings(GtkButton *, gpointer user_data) {
 }
 void App::on_back(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->go_back();
+}
+void App::on_tab_toggled(GtkToggleButton *button, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (self->syncing_tabs_) return;
+    if (!gtk_toggle_button_get_active(button)) return;
+    const char *name =
+        static_cast<const char *>(g_object_get_data(G_OBJECT(button), "tab-name"));
+    if (name) self->switch_tab(name);
 }
 void App::on_recent_clicked(GtkButton *b, gpointer user_data) {
     App *self = static_cast<App *>(user_data);
