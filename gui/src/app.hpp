@@ -7,6 +7,8 @@
 
 #include "report.hpp"
 
+enum class BackTarget { Home, Stats, Library };
+
 struct LibraryEntry {
     std::string cache_key;
     std::string date;
@@ -69,16 +71,24 @@ private:
     void show_library();
     void open_library_row(GtkTreeIter *it);
     void open_stats_row(GtkTreeIter *it);
+    void set_back_target(BackTarget target);
+    void go_back();
+    BackTarget page_origin() const;
 
     void choose_log();
     void choose_report();
     void open_log_file(const std::string &path, int forced_player = -1,
                        const std::string &note = "",
-                       const std::string &recent_path = "");
-    void open_report_file(const std::string &path);
-    void open_any_file(const std::string &path);
-    void handle_html_file(const std::string &path);
-    void handle_mjai_file(const std::string &path);
+                       const std::string &recent_path = "",
+                       BackTarget origin = BackTarget::Home);
+    void open_report_file(const std::string &path,
+                          BackTarget origin = BackTarget::Home);
+    void open_any_file(const std::string &path,
+                       BackTarget origin = BackTarget::Home);
+    void handle_html_file(const std::string &path,
+                          BackTarget origin = BackTarget::Home);
+    void handle_mjai_file(const std::string &path,
+                          BackTarget origin = BackTarget::Home);
     void batch_add_paths(const std::vector<std::string> &paths, bool recursive);
     void batch_start();
     void batch_stop();
@@ -206,6 +216,7 @@ private:
     GtkListStore *stats_store_ = nullptr;
     GtkWidget *stats_chart_ = nullptr;
     double stats_match_avg_ = 0.0;
+    BackTarget back_target_ = BackTarget::Home;
     GtkWidget *library_page_ = nullptr;
     GtkWidget *library_summary_ = nullptr;
     GtkWidget *library_view_ = nullptr;

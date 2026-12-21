@@ -1213,7 +1213,47 @@ void App::open_settings_dialog() {
     gtk_widget_destroy(dialog);
 }
 
+void App::set_back_target(BackTarget target) {
+    back_target_ = target;
+    if (!back_button_) return;
+    const char *label = "← Логи";
+    if (target == BackTarget::Stats) label = "← Статистика";
+    else if (target == BackTarget::Library) label = "← База игр";
+    gtk_button_set_label(GTK_BUTTON(back_button_), label);
+}
+
+BackTarget App::page_origin() const {
+    if (stack_) {
+        const char *name = gtk_stack_get_visible_child_name(GTK_STACK(stack_));
+        if (name) {
+            std::string page = name;
+            if (page == "stats") return BackTarget::Stats;
+            if (page == "library") return BackTarget::Library;
+            if (page == "report" || page == "prepare" || page == "progress")
+                return back_target_;
+        }
+    }
+    return BackTarget::Home;
+}
+
+void App::go_back() {
+    if (running_) {
+        show_error("Сначала отмените разбор.");
+        return;
+    }
+    if (back_target_ == BackTarget::Stats) {
+        show_stats();
+        return;
+    }
+    if (back_target_ == BackTarget::Library) {
+        show_library();
+        return;
+    }
+    show_start();
+}
+
 void App::show_start() {
+    set_back_target(BackTarget::Home);
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "start");
     gtk_widget_hide(topbar_);
 }
@@ -1249,6 +1289,7 @@ void App::show_report() {
 }
 
 void App::show_batch() {
+    set_back_target(BackTarget::Home);
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "batch");
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, TRUE);
@@ -1257,6 +1298,7 @@ void App::show_batch() {
 
 void App::show_stats() {
     load_stats();
+    set_back_target(BackTarget::Home);
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "stats");
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, TRUE);
@@ -1807,6 +1849,7 @@ std::string utf8_lower_cpp(const std::string &s) {
 
 void App::show_library() {
     load_library();
+    set_back_target(BackTarget::Home);
     gtk_stack_set_visible_child_name(GTK_STACK(stack_), "library");
     gtk_widget_show(topbar_);
     gtk_widget_set_sensitive(back_button_, TRUE);
@@ -1935,11 +1978,11 @@ void App::open_library_row(GtkTreeIter *it) {
     g_free(log);
     g_free(kind);
     if (k == "game" && !r.empty() && exists(r)) {
-        open_report_file(r);
+        open_report_file(r, BackTarget::Library);
         return;
     }
     if (!l.empty() && exists(l)) {
-        open_any_file(l);
+        open_any_file(l, BackTarget::Library);
         return;
     }
     show_error("Не найден файл отчёта или лога для выбранной игры.");
@@ -1968,7 +2011,7 @@ void App::open_stats_row(GtkTreeIter *it) {
         report = find_report();
     }
     if (!report.empty()) {
-        open_report_file(report);
+        open_report_file(report, BackTarget::Stats);
         return;
     }
     show_error("Не найден файл отчёта для выбранной игры.");
@@ -2383,7 +2426,7 @@ void App::update_prepare_info() {
 
 void App::open_log_file(const std::string &path, int forced_player,
                         const std::string &note,
-                        const std::string &recent_path) {
+                        const std::string &recent_path, BackTarget origin) {
     std::vector<std::string> names;
     std::string rule, date;
     if (!parse_log_json(path, &names, &rule, &date)) {
@@ -2417,10 +2460,11 @@ void App::open_log_file(const std::string &path, int forced_player,
     }
     if (recent_path != "-") add_recent(recent_path.empty() ? path : recent_path);
     else rebuild_recent();
+    set_back_target(origin);
     show_prepare();
 }
 
-void App::open_report_file(const std::string &path) {
+void App::open_report_file(const std::string &path, BackTarget origin) {
     Report report;
     std::string error;
     if (!load_report(path, report, error)) {
@@ -2435,10 +2479,11 @@ void App::open_report_file(const std::string &path) {
     has_report_ = true;
     report_view_->set_report(report);
     add_recent(path);
+    set_back_target(origin);
     show_report();
 }
 
-void App::handle_html_file(const std::string &path) {
+void App::handle_html_file(const std::string &path, BackTarget origin) {
     std::string cli = default_mr_import();
     if (!exists(cli)) {
         show_error(
@@ -2483,10 +2528,10 @@ void App::handle_html_file(const std::string &path) {
         return;
     }
     int player = info.value("player_id", -1);
-    open_log_file(converted, player, "HTML → tenhou.net/6", path);
+    open_log_file(converted, player, "HTML → tenhou.net/6", path, origin);
 }
 
-void App::handle_mjai_file(const std::string &path) {
+void App::handle_mjai_file(const std::string &path, BackTarget origin) {
     std::string cli = default_mr_import();
     if (!exists(cli)) {
         show_error("Не найден mr-import.exe для разбора MJAI-лога.");
@@ -2512,12 +2557,12 @@ void App::handle_mjai_file(const std::string &path) {
             "tenhou-лог.");
         return;
     }
-    open_log_file(paired, -1, "MJAI → парный tenhou.net/6", path);
+    open_log_file(paired, -1, "MJAI → парный tenhou.net/6", path, origin);
 }
 
-void App::open_any_file(const std::string &path) {
+void App::open_any_file(const std::string &path, BackTarget origin) {
     if (looks_like_html(path)) {
-        handle_html_file(path);
+        handle_html_file(path, origin);
         return;
     }
     std::string text = read_text_file(path);
@@ -2528,7 +2573,7 @@ void App::open_any_file(const std::string &path) {
     std::string first_line = text.substr(0, text.find('\n'));
     if (first_line.find("\"type\"") != std::string::npos &&
         first_line.find("start_game") != std::string::npos) {
-        handle_mjai_file(path);
+        handle_mjai_file(path, origin);
         return;
     }
     nlohmann::json j;
@@ -2539,9 +2584,9 @@ void App::open_any_file(const std::string &path) {
         return;
     }
     if (j.is_object() && j.contains("review")) {
-        open_report_file(path);
+        open_report_file(path, origin);
     } else {
-        open_log_file(path);
+        open_log_file(path, -1, "", "", origin);
     }
 }
 
@@ -2619,7 +2664,7 @@ void App::choose_log() {
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         if (fn) {
-            open_any_file(fn);
+            open_any_file(fn, page_origin());
             g_free(fn);
         }
     }
@@ -2642,7 +2687,7 @@ void App::choose_report() {
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         if (fn) {
-            open_report_file(fn);
+            open_report_file(fn, page_origin());
             g_free(fn);
         }
     }
@@ -3466,12 +3511,7 @@ void App::on_settings(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->open_settings_dialog();
 }
 void App::on_back(GtkButton *, gpointer user_data) {
-    App *self = static_cast<App *>(user_data);
-    if (self->running_) {
-        self->show_error("Сначала отмените разбор.");
-        return;
-    }
-    self->show_start();
+    static_cast<App *>(user_data)->go_back();
 }
 void App::on_recent_clicked(GtkButton *b, gpointer user_data) {
     App *self = static_cast<App *>(user_data);
@@ -3501,7 +3541,7 @@ gboolean App::on_key_press(GtkWidget *, GdkEventKey *event, gpointer user_data) 
         if (self->running_)
             self->cancel_review();
         else
-            self->show_start();
+            self->go_back();
         return TRUE;
     }
     if (self->stack_ &&
@@ -3546,7 +3586,7 @@ void App::on_drag_data(GtkWidget *, GdkDragContext *, gint, gint,
         for (int i = 0; uris[i]; i++) {
             gchar *path = g_filename_from_uri(uris[i], nullptr, nullptr);
             if (path) {
-                self->open_any_file(path);
+                self->open_any_file(path, self->page_origin());
                 g_free(path);
                 break;
             }
