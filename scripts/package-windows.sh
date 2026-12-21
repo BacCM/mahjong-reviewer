@@ -26,6 +26,12 @@ if [ -f "$ROOT/tools/mr-fetch/target/release/mr-fetch.exe" ]; then
     cp "$ROOT/tools/mr-fetch/target/release/mr-fetch.exe" "$BIN/"
 fi
 
+# --- browser userscript for collecting Mahjong Soul game UUIDs ---
+if [ -f "$ROOT/tools/majsoul-userscript/majsoul-history.user.js" ]; then
+    mkdir -p "$DIST/userscripts"
+    cp "$ROOT/tools/majsoul-userscript/majsoul-history.user.js" "$DIST/userscripts/"
+fi
+
 mkdir -p "$BIN/akochan"
 cp "$ROOT/third_party/akochan/system.exe" "$BIN/akochan/"
 cp "$ROOT/third_party/akochan/ai.dll" "$BIN/akochan/"

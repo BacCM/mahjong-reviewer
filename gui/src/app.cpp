@@ -2588,12 +2588,51 @@ void App::open_majsoul_dialog() {
     gtk_label_set_xalign(GTK_LABEL(label), 0.0);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+    GtkWidget *file_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *from_file = gtk_button_new_with_label("Из файла…");
+    gtk_box_pack_start(GTK_BOX(file_row), from_file, FALSE, FALSE, 0);
+    GtkWidget *file_hint =
+        gtk_label_new("majsoul-games.txt из userscript или список ссылок");
+    gtk_label_set_xalign(GTK_LABEL(file_hint), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(file_hint), "dim");
+    gtk_box_pack_start(GTK_BOX(file_row), file_hint, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), file_row, FALSE, FALSE, 0);
     GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_widget_set_vexpand(scroll, TRUE);
     GtkWidget *view = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
     gtk_container_add(GTK_CONTAINER(scroll), view);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
+    g_signal_connect(
+        from_file, "clicked",
+        G_CALLBACK(+[](GtkButton *, gpointer data) {
+            GtkWidget *tv = static_cast<GtkWidget *>(data);
+            GtkWidget *fc = gtk_file_chooser_dialog_new(
+                "Список игр Mahjong Soul", nullptr,
+                GTK_FILE_CHOOSER_ACTION_OPEN, "Отмена", GTK_RESPONSE_CANCEL,
+                "Открыть", GTK_RESPONSE_ACCEPT, nullptr);
+            GtkFileFilter *ff = gtk_file_filter_new();
+            gtk_file_filter_set_name(ff, "Текстовые списки");
+            gtk_file_filter_add_pattern(ff, "*.txt");
+            gtk_file_filter_add_pattern(ff, "*.list");
+            gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(fc), ff);
+            if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
+                gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(fc));
+                if (fn) {
+                    gchar *contents = nullptr;
+                    gsize len = 0;
+                    if (g_file_get_contents(fn, &contents, &len, nullptr)) {
+                        GtkTextBuffer *b =
+                            gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
+                        gtk_text_buffer_set_text(b, contents, (gint)len);
+                        g_free(contents);
+                    }
+                    g_free(fn);
+                }
+            }
+            gtk_widget_destroy(fc);
+        }),
+        view);
     gtk_widget_show_all(dialog);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
