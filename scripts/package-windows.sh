@@ -22,6 +22,9 @@ fi
 if [ -f "$ROOT/tools/mr-batch/target/release/mr-batch.exe" ]; then
     cp "$ROOT/tools/mr-batch/target/release/mr-batch.exe" "$BIN/"
 fi
+if [ -f "$ROOT/tools/mr-fetch/target/release/mr-fetch.exe" ]; then
+    cp "$ROOT/tools/mr-fetch/target/release/mr-fetch.exe" "$BIN/"
+fi
 
 mkdir -p "$BIN/akochan"
 cp "$ROOT/third_party/akochan/system.exe" "$BIN/akochan/"

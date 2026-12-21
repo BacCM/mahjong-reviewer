@@ -55,6 +55,8 @@ private:
     void batch_add_paths(const std::vector<std::string> &paths, bool recursive);
     void batch_start();
     void batch_stop();
+    void open_majsoul_dialog();
+    void start_majsoul_fetch(const std::vector<std::string> &links);
     void load_stats();
     void adopt_report();
     int effective_jobs() const;
@@ -95,6 +97,9 @@ private:
     static void on_window_destroy(GtkWidget *, gpointer);
     static void on_batch_add_files(GtkButton *, gpointer);
     static void on_batch_add_folder(GtkButton *, gpointer);
+    static void on_batch_majsoul(GtkButton *, gpointer);
+    static void on_majsoul_stdout(GObject *, GAsyncResult *, gpointer);
+    static void on_majsoul_wait(GObject *, GAsyncResult *, gpointer);
     static void on_batch_start(GtkButton *, gpointer);
     static void on_batch_stop(GtkButton *, gpointer);
     static void on_batch_stats(GtkButton *, gpointer);
@@ -150,6 +155,7 @@ private:
     GtkWidget *batch_label_ = nullptr;
     GtkWidget *batch_start_button_ = nullptr;
     GtkWidget *batch_stop_button_ = nullptr;
+    GtkWidget *batch_majsoul_button_ = nullptr;
 
     GtkWidget *stats_page_ = nullptr;
     GtkWidget *stats_summary_ = nullptr;
@@ -175,6 +181,10 @@ private:
     GDataInputStream *stderr_stream_ = nullptr;
     GSubprocess *batch_proc_ = nullptr;
     GDataInputStream *batch_stream_ = nullptr;
+    GSubprocess *majsoul_proc_ = nullptr;
+    GDataInputStream *majsoul_stream_ = nullptr;
+    size_t majsoul_added_ = 0;
+    size_t majsoul_total_ = 0;
     size_t batch_total_ = 0;
     size_t batch_processed_ = 0;
     int batch_active_ = 0;

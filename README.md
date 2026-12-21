@@ -152,6 +152,34 @@ mr-batch stats [--name НИК] [--json]
 Файлы без найденного игрока получают статус `нужен игрок` — пакет продолжает
 остальные.
 
+## Mahjong Soul
+
+Кнопка «Mahjong Soul…» на странице пакетной обработки принимает ссылки
+`?paipu=…` или UUID реплеев (по одной на строку), скачивает записи через
+gateway Mahjong Soul и конвертирует их в tenhou.net/6, после чего ставит в
+очередь разбора.
+
+CLI:
+
+```bash
+mr-fetch majsoul [--library DIR] [--out FILE] URL|UUID|FILE...
+mr-fetch majsoul --list
+```
+
+Для входа используется запасной аккаунт Yostar/Mahjong Soul; файлы в
+`%LOCALAPPDATA%\mahjong-reviewer\`:
+
+```
+majsoul-token.txt   # Yostar token из US-MAJONGSOUL-account.token (websdk/cache)
+majsoul-uid.txt     # Yostar UID (числовой ID)
+majsoul-device.txt  # DeviceID из websdk/cache
+```
+
+Также поддерживаются переменные `MR_MAJSOUL_TOKEN`, `MR_MAJSOUL_UID`,
+`MR_MAJSOUL_DEVICE` и `HTTPS_PROXY`. Скачивание идёт с паузами между
+запросами; санма пока не поддерживается. Логи сохраняются в
+`library/logs/majsoul-<uuid>.tenhou.json`.
+
 ## Статистика
 
 Старт → «Статистика»: сводка (игры, решения, средний рейтинг, match%, ошибки,

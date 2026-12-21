@@ -299,6 +299,22 @@ std::string default_mr_batch() {
     return pick_path(c);
 }
 
+std::string default_mr_fetch() {
+    std::string env = env_or("MR_FETCH");
+    if (!env.empty()) return env;
+    std::string d = exe_dir();
+    std::vector<std::string> c;
+    for (const std::string &base : {d, d + "/..", d + "/../.."}) {
+        c.push_back(base + "/" + exe_name("mr-fetch"));
+        c.push_back(base + "/tools/mr-fetch/target/release/" +
+                    exe_name("mr-fetch"));
+    }
+    c.push_back("D:/fun_files/mahjong/application/tools/mr-fetch/target/"
+                "release/" +
+                exe_name("mr-fetch"));
+    return pick_path(c);
+}
+
 std::string default_library_dir() {
     const char *local = g_getenv("LOCALAPPDATA");
     std::string base = local ? local : g_get_home_dir();
@@ -668,9 +684,14 @@ void App::build_batch_page() {
     batch_stop_button_ = gtk_button_new_with_label("Остановить");
     gtk_widget_set_sensitive(batch_stop_button_, FALSE);
     GtkWidget *to_stats = gtk_button_new_with_label("Статистика");
+    batch_majsoul_button_ = gtk_button_new_with_label("Mahjong Soul…");
+    gtk_widget_set_tooltip_text(batch_majsoul_button_,
+                                "Скачать реплеи по ссылкам ?paipu=…");
     g_signal_connect(add_files, "clicked", G_CALLBACK(on_batch_add_files), this);
     g_signal_connect(add_folder, "clicked", G_CALLBACK(on_batch_add_folder),
                      this);
+    g_signal_connect(batch_majsoul_button_, "clicked",
+                     G_CALLBACK(on_batch_majsoul), this);
     g_signal_connect(batch_start_button_, "clicked",
                      G_CALLBACK(on_batch_start), this);
     g_signal_connect(batch_stop_button_, "clicked", G_CALLBACK(on_batch_stop),
@@ -680,6 +701,7 @@ void App::build_batch_page() {
     gtk_box_pack_start(GTK_BOX(toolbar), add_folder, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), batch_start_button_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), batch_stop_button_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), batch_majsoul_button_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), to_stats, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(batch_page_), toolbar, FALSE, FALSE, 0);
 
@@ -1281,6 +1303,11 @@ void App::batch_start() {
 }
 
 void App::batch_stop() {
+    if (majsoul_proc_) {
+        g_subprocess_force_exit(majsoul_proc_);
+        if (batch_label_) gtk_label_set_text(GTK_LABEL(batch_label_), "Скачивание остановлено.");
+        return;
+    }
     if (!batch_proc_) return;
     dbg("batch_stop requested");
 #ifdef G_OS_WIN32
@@ -2544,6 +2571,178 @@ void App::queue_batch_start() {
             return G_SOURCE_REMOVE;
         },
         this, nullptr);
+}
+
+void App::open_majsoul_dialog() {
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+        "Скачать из Mahjong Soul", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
+        "Отмена", GTK_RESPONSE_CANCEL, "Скачать", GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 620, 320);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    gtk_container_add(GTK_CONTAINER(area), box);
+    GtkWidget *label = gtk_label_new(
+        "Вставьте ссылки на реплеи (…?paipu=UUID_…) или UUID — по одной на строку.\n"
+        "Нужен токен запасного аккаунта в %LOCALAPPDATA%\\mahjong-reviewer\\majsoul-token.txt");
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+    GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *view = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    gtk_container_add(GTK_CONTAINER(scroll), view);
+    gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
+    gtk_widget_show_all(dialog);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        GtkTextIter start, end;
+        gtk_text_buffer_get_bounds(buf, &start, &end);
+        gchar *text = gtk_text_buffer_get_text(buf, &start, &end, FALSE);
+        std::vector<std::string> links;
+        if (text) {
+            std::istringstream in(text);
+            std::string line;
+            while (std::getline(in, line)) {
+                std::string t = trimmed(line);
+                if (!t.empty()) links.push_back(t);
+            }
+            g_free(text);
+        }
+        if (links.empty()) {
+            gtk_widget_destroy(dialog);
+            show_error("Укажите хотя бы одну ссылку или UUID.");
+            return;
+        }
+        gtk_widget_destroy(dialog);
+        start_majsoul_fetch(links);
+        return;
+    }
+    gtk_widget_destroy(dialog);
+}
+
+void App::start_majsoul_fetch(const std::vector<std::string> &links) {
+    if (majsoul_proc_ || batch_proc_) return;
+    std::string cli = default_mr_fetch();
+    if (!exists(cli)) {
+        show_error("Не найден mr-fetch. Соберите tools/mr-fetch.");
+        return;
+    }
+    std::vector<std::string> args = {cli, "majsoul", "--json"};
+    for (const auto &l : links) args.push_back(l);
+    std::vector<const char *> argv;
+    for (const auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+    GError *err = nullptr;
+    GSubprocessLauncher *launcher =
+        g_subprocess_launcher_new((GSubprocessFlags)(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE));
+    majsoul_proc_ = g_subprocess_launcher_spawnv(launcher, argv.data(), &err);
+    g_object_unref(launcher);
+    if (!majsoul_proc_) {
+        std::string msg = err ? err->message : "не удалось запустить mr-fetch";
+        if (err) g_error_free(err);
+        show_error(msg);
+        return;
+    }
+    majsoul_added_ = 0;
+    majsoul_total_ = links.size();
+    gtk_widget_set_sensitive(batch_start_button_, FALSE);
+    gtk_widget_set_sensitive(batch_stop_button_, TRUE);
+    if (batch_majsoul_button_) gtk_widget_set_sensitive(batch_majsoul_button_, FALSE);
+    if (batch_label_)
+        gtk_label_set_text(GTK_LABEL(batch_label_), "Скачивание из Mahjong Soul…");
+    GInputStream *pipe = g_subprocess_get_stdout_pipe(majsoul_proc_);
+    majsoul_stream_ = g_data_input_stream_new(pipe);
+    g_data_input_stream_set_newline_type(majsoul_stream_,
+                                         G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    g_data_input_stream_read_line_async(majsoul_stream_, G_PRIORITY_DEFAULT,
+                                        nullptr, on_majsoul_stdout, this);
+    g_subprocess_wait_async(majsoul_proc_, nullptr, on_majsoul_wait, this);
+}
+
+void App::on_batch_majsoul(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->open_majsoul_dialog();
+}
+
+void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
+                            gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GDataInputStream *stream = G_DATA_INPUT_STREAM(source);
+    GError *err = nullptr;
+    gchar *line =
+        g_data_input_stream_read_line_finish_utf8(stream, res, nullptr, &err);
+    if (err) g_error_free(err);
+    if (!line) return;
+    std::string text = line;
+    g_free(line);
+    nlohmann::json ev;
+    try {
+        ev = nlohmann::json::parse(text);
+    } catch (const std::exception &) {
+        g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
+                                            on_majsoul_stdout, self);
+        return;
+    }
+    std::string event = ev.value("event", "");
+    if (event == "start") {
+        self->majsoul_total_ = ev.value("total", (int)self->majsoul_total_);
+    } else if (event == "saved") {
+        std::string path = ev.value("file", "");
+        if (!path.empty()) {
+            self->append_batch_row(path);
+            self->majsoul_added_++;
+        }
+        if (self->batch_label_) {
+            std::string msg = "Скачано: " + std::to_string(self->majsoul_added_) +
+                              " из " + std::to_string(self->majsoul_total_);
+            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
+        }
+    } else if (event == "error") {
+        std::string e = ev.value("error", "");
+        dbg("majsoul fetch error: " + e);
+    } else if (event == "summary") {
+        int saved = ev.value("saved", 0);
+        int errors = ev.value("errors", 0);
+        if (self->batch_label_) {
+            std::string msg = "Скачано: " + std::to_string(saved) +
+                              (errors > 0 ? ", ошибок: " + std::to_string(errors) : "");
+            gtk_label_set_text(GTK_LABEL(self->batch_label_), msg.c_str());
+        }
+    }
+    g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
+                                        on_majsoul_stdout, self);
+}
+
+void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
+                          gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GError *err = nullptr;
+    g_subprocess_wait_finish(G_SUBPROCESS(source), res, &err);
+    if (err) g_error_free(err);
+    if (self->majsoul_stream_) {
+        g_object_unref(self->majsoul_stream_);
+        self->majsoul_stream_ = nullptr;
+    }
+    if (self->majsoul_proc_) {
+        g_object_unref(self->majsoul_proc_);
+        self->majsoul_proc_ = nullptr;
+    }
+    gtk_widget_set_sensitive(self->batch_start_button_, TRUE);
+    gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
+    if (self->batch_majsoul_button_)
+        gtk_widget_set_sensitive(self->batch_majsoul_button_, TRUE);
+    if (self->majsoul_added_ > 0) {
+        g_timeout_add(
+            250,
+            [](gpointer p) -> gboolean {
+                App *a = static_cast<App *>(p);
+                if (!a->batch_proc_) a->batch_start();
+                return G_SOURCE_REMOVE;
+            },
+            self);
+    }
 }
 
 void App::on_batch_add_files(GtkButton *, gpointer user_data) {
