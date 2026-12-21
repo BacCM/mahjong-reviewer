@@ -7,6 +7,25 @@
 
 #include "report.hpp"
 
+struct LibraryEntry {
+    std::string date;
+    std::string player;
+    std::string rule_raw;
+    std::string rule_display;
+    std::string source;
+    std::string source_path;
+    std::string rounds;
+    std::string rating;
+    std::string match;
+    std::string errors;
+    std::string ev;
+    std::string status;
+    std::string kind;
+    std::string report;
+    std::string log;
+    std::string search;
+};
+
 class App {
 public:
     App();
@@ -21,6 +40,7 @@ public:
     void show_report_file(const std::string &path);
     void open_batch_page();
     void open_stats_page();
+    void open_library_page();
     void queue_batch_path(const std::string &path);
     void queue_batch_start();
 
@@ -32,6 +52,9 @@ private:
     void build_progress_page();
     void build_batch_page();
     void build_stats_page();
+    void build_library_page();
+    void load_library();
+    void fill_library_store();
     void load_settings();
     void save_settings();
     void open_settings_dialog();
@@ -42,6 +65,8 @@ private:
     void show_report();
     void show_batch();
     void show_stats();
+    void show_library();
+    void open_library_row(GtkTreeIter *it);
 
     void choose_log();
     void choose_report();
@@ -110,7 +135,13 @@ private:
     static void on_batch_stats(GtkButton *, gpointer);
     static void on_open_batch(GtkButton *, gpointer);
     static void on_open_stats(GtkButton *, gpointer);
+    static void on_open_library(GtkButton *, gpointer);
     static void on_stats_refresh(GtkButton *, gpointer);
+    static void on_library_refresh(GtkButton *, gpointer);
+    static void on_library_filter_changed(GtkWidget *, gpointer);
+    static void on_library_row_activated(GtkTreeView *, GtkTreePath *,
+                                         GtkTreeViewColumn *, gpointer);
+    static void on_library_open(GtkButton *, gpointer);
     static void on_batch_stdout(GObject *, GAsyncResult *, gpointer);
     static void on_batch_wait(GObject *, GAsyncResult *, gpointer);
     static gboolean on_stats_draw(GtkWidget *, cairo_t *, gpointer);
@@ -170,6 +201,13 @@ private:
     GtkListStore *stats_store_ = nullptr;
     GtkWidget *stats_chart_ = nullptr;
     double stats_match_avg_ = 0.0;
+    GtkWidget *library_page_ = nullptr;
+    GtkWidget *library_summary_ = nullptr;
+    GtkWidget *library_view_ = nullptr;
+    GtkListStore *library_store_ = nullptr;
+    GtkWidget *library_search_ = nullptr;
+    GtkWidget *library_status_combo_ = nullptr;
+    std::vector<LibraryEntry> library_entries_;
     int last_player_ = -1;
     std::string last_filter_;
     std::string last_tactics_;

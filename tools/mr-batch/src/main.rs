@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -1643,6 +1643,210 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn path_key(p: &Path) -> String {
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = canon.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        return s.to_lowercase();
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn log_source_kind(name: &str) -> &'static str {
+    if name.starts_with("majsoul-") {
+        "majsoul"
+    } else if name.starts_with("html-") {
+        "html"
+    } else {
+        "tenhou"
+    }
+}
+
+fn cmd_library(args: &[String]) -> Result<(), String> {
+    let mut lib_arg = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--library" if i + 1 < args.len() => {
+                lib_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let lib = library_dir(lib_arg.as_deref());
+    let games_dir = lib.join("games");
+    let reports_dir = lib.join("reports");
+    let logs_dir = lib.join("logs");
+    let mut entries: Vec<Value> = Vec::new();
+    let mut referenced: HashSet<String> = HashSet::new();
+    let mut processed = 0usize;
+    let mut partial = 0usize;
+
+    if let Ok(rd) = fs::read_dir(&games_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(v) = read_json(&path) else { continue };
+            let key = v
+                .get("cache_key")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            let source_log = v["source"]["log"].as_str().unwrap_or("").to_string();
+            let mut log_path = PathBuf::from(&source_log);
+            if let Some(fname) = log_path.file_name() {
+                let cand = logs_dir.join(fname);
+                if cand.is_file() {
+                    log_path = cand;
+                }
+            }
+            if !source_log.is_empty() {
+                referenced.insert(path_key(&log_path));
+            }
+            let key_report = reports_dir.join(format!("{key}.json"));
+            let report_path = if key_report.is_file() {
+                key_report
+            } else {
+                v["source"]["report"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| reports_dir.join(format!("{key}.json")))
+            };
+            let is_partial = v["partial"]["is_partial"].as_bool().unwrap_or(false);
+            processed += 1;
+            if is_partial {
+                partial += 1;
+            }
+            entries.push(json!({
+                "kind": "game",
+                "cache_key": key,
+                "played_at": v.get("played_at").cloned().unwrap_or(json!("")),
+                "rule": v.get("rule").cloned().unwrap_or(json!("")),
+                "player": v.get("player").cloned().unwrap_or(Value::Null),
+                "summary": v.get("summary").cloned().unwrap_or(Value::Null),
+                "partial": is_partial,
+                "kyokus": v.get("kyokus").and_then(|k| k.as_array()).map(|a| a.len()).unwrap_or(0),
+                "source": {
+                    "kind": v["source"]["kind"].as_str().unwrap_or(""),
+                    "path": v["source"]["path"].as_str().unwrap_or(""),
+                    "log": log_path.to_string_lossy(),
+                    "report": report_path.to_string_lossy(),
+                },
+                "log_exists": log_path.is_file(),
+                "report_exists": report_path.is_file(),
+            }));
+        }
+    }
+
+    let mut unprocessed = 0usize;
+    if let Ok(rd) = fs::read_dir(&logs_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            if referenced.contains(&path_key(&path)) {
+                continue;
+            }
+            let Ok(v) = read_json(&path) else { continue };
+            let Some(kyokus) = v.get("log").and_then(|l| l.as_array()) else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let date = v
+                .get("title")
+                .and_then(|t| t.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            let rule = v["rule"]["disp"].as_str().unwrap_or("").to_string();
+            let names = v
+                .get("name")
+                .and_then(|n| n.as_array())
+                .cloned()
+                .map(Value::Array)
+                .unwrap_or_else(|| json!([]));
+            unprocessed += 1;
+            entries.push(json!({
+                "kind": "log",
+                "cache_key": "",
+                "played_at": date,
+                "rule": rule,
+                "player": {"id": 0, "name": ""},
+                "summary": Value::Null,
+                "partial": false,
+                "kyokus": kyokus.len(),
+                "names": names,
+                "source": {
+                    "kind": log_source_kind(&name),
+                    "path": path.to_string_lossy(),
+                    "log": path.to_string_lossy(),
+                    "report": "",
+                },
+                "log_exists": true,
+                "report_exists": false,
+            }));
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b["played_at"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["played_at"].as_str().unwrap_or(""))
+    });
+    let summary = json!({
+        "total": entries.len(),
+        "processed": processed,
+        "partial": partial,
+        "unprocessed": unprocessed,
+    });
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({"summary": summary, "entries": entries}))
+                .unwrap_or_default()
+        );
+    } else {
+        println!("Всего: {} (обработано: {}, частичных: {}, не разобрано: {})",
+            entries.len(), processed, partial, unprocessed);
+        for e in &entries {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                e["played_at"].as_str().unwrap_or(""),
+                e["player"]["name"].as_str().unwrap_or(""),
+                e["rule"].as_str().unwrap_or(""),
+                e["source"]["kind"].as_str().unwrap_or(""),
+                if e["kind"] == "game" { "обработана" } else { "не разобрана" },
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_adopt(args: &[String]) -> Result<(), String> {
     let mut log_path = None;
     let mut report_path = None;
@@ -1784,6 +1988,7 @@ fn usage() {
     eprintln!("  mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]");
     eprintln!("  mr-batch check --log LOG --player N [--kyoku LIST]");
     eprintln!("  mr-batch list [--json]");
+    eprintln!("  mr-batch library [--json]");
     eprintln!("  mr-batch stats [--name NICK] [--json]");
 }
 
@@ -1798,6 +2003,7 @@ fn main() {
         "add" => cmd_add(&args[1..]),
         "adopt" => cmd_adopt(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "library" => cmd_library(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "stats" => cmd_stats(&args[1..]),
         _ => {

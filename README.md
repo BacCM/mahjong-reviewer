@@ -137,6 +137,7 @@ mr-batch add [--name НИК] [--player N] [--kyoku E2] [--jobs N] [--force] [--j
 mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]
 mr-batch check --log LOG --player N [--kyoku LIST]
 mr-batch list [--json]
+mr-batch library [--json]
 mr-batch stats [--name НИК] [--json]
 ```
 
@@ -244,6 +245,18 @@ WebSocket-ответы списка игр на странице.
 
 Без токена amae-koromo вернёт HTTP 429 с требованием CAPTCHA — приложение
 покажет понятную ошибку.
+
+## База игр
+
+Старт → «База игр…» (или `mahjong-reviewer --games`): таблица всех игр из
+`~/mahjong-reviewer/library` — обработанных и ещё не разобранных логов.
+Показывает дату, игрока, правило, источник (Mahjong Soul / HTML / Tenhou),
+число раздач, рейтинг, Match%, ошибки, EV loss и статус
+(`обработана / частичная / не разобрана`). Есть поиск и фильтр по статусу.
+
+Двойной клик или «Открыть»: для обработанной игры открывается отчёт во
+встроенном просмотрщике, для необработанного лога — экран подготовки к
+разбору. Данные берутся из `mr-batch library --json`.
 
 ## Статистика
 

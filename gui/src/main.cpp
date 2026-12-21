@@ -97,6 +97,9 @@ int main(int argc, char **argv) {
         } else if (arg == "--batch") {
             app.open_batch_page();
             page_loaded = true;
+        } else if (arg == "--games") {
+            app.open_library_page();
+            page_loaded = true;
         } else if (arg == "--batch-add" && i + 1 < argc) {
             app.open_batch_page();
             app.queue_batch_path(argv[++i]);

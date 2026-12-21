@@ -595,10 +595,13 @@ void App::build_start_page() {
     GtkWidget *tools_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(tools_row, GTK_ALIGN_CENTER);
     GtkWidget *batch_btn = gtk_button_new_with_label("Пакетная обработка…");
+    GtkWidget *library_btn = gtk_button_new_with_label("База игр…");
     GtkWidget *stats_btn = gtk_button_new_with_label("Статистика");
     g_signal_connect(batch_btn, "clicked", G_CALLBACK(on_open_batch), this);
+    g_signal_connect(library_btn, "clicked", G_CALLBACK(on_open_library), this);
     g_signal_connect(stats_btn, "clicked", G_CALLBACK(on_open_stats), this);
     gtk_box_pack_start(GTK_BOX(tools_row), batch_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tools_row), library_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tools_row), stats_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(start_page_), tools_row, FALSE, FALSE, 0);
 
@@ -835,8 +838,11 @@ void App::build_stats_page() {
 
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh = gtk_button_new_with_label("Обновить");
+    GtkWidget *to_library = gtk_button_new_with_label("База игр…");
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_stats_refresh), this);
+    g_signal_connect(to_library, "clicked", G_CALLBACK(on_open_library), this);
     gtk_box_pack_start(GTK_BOX(toolbar), refresh, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), to_library, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(stats_page_), toolbar, FALSE, FALSE, 0);
 
     stats_summary_ = gtk_label_new("Нет данных.");
@@ -871,6 +877,75 @@ void App::build_stats_page() {
     gtk_stack_add_named(GTK_STACK(stack_), stats_page_, "stats");
 }
 
+void App::build_library_page() {
+    library_page_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(library_page_), 24);
+
+    GtkWidget *title = gtk_label_new("База игр");
+    gtk_style_context_add_class(gtk_widget_get_style_context(title), "big-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(library_page_), title, FALSE, FALSE, 0);
+
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *refresh = gtk_button_new_with_label("Обновить");
+    GtkWidget *open_btn = gtk_button_new_with_label("Открыть");
+    gtk_widget_set_tooltip_text(open_btn,
+                                "Открыть отчёт для обработанной игры или лог для новой");
+    g_signal_connect(refresh, "clicked", G_CALLBACK(on_library_refresh), this);
+    g_signal_connect(open_btn, "clicked", G_CALLBACK(on_library_open), this);
+    gtk_box_pack_start(GTK_BOX(toolbar), refresh, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), open_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(library_page_), toolbar, FALSE, FALSE, 0);
+
+    GtkWidget *filter_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    library_search_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(library_search_),
+                                   "Поиск: игрок, файл, дата, правило…");
+    gtk_widget_set_hexpand(library_search_, TRUE);
+    g_signal_connect(library_search_, "changed",
+                     G_CALLBACK(on_library_filter_changed), this);
+    gtk_box_pack_start(GTK_BOX(filter_row), library_search_, TRUE, TRUE, 0);
+    library_status_combo_ = gtk_combo_box_text_new();
+    for (const char *s : {"Все", "Обработанные", "Частичные", "Не разобрано"})
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(library_status_combo_), s);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(library_status_combo_), 0);
+    g_signal_connect(library_status_combo_, "changed",
+                     G_CALLBACK(on_library_filter_changed), this);
+    gtk_box_pack_start(GTK_BOX(filter_row), library_status_combo_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(library_page_), filter_row, FALSE, FALSE, 0);
+
+    library_summary_ = gtk_label_new("Игр: —");
+    gtk_label_set_xalign(GTK_LABEL(library_summary_), 0.0);
+    gtk_box_pack_start(GTK_BOX(library_page_), library_summary_, FALSE, FALSE, 0);
+
+    library_store_ = gtk_list_store_new(
+        14, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_STRING, G_TYPE_STRING);
+    library_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(library_store_));
+    const char *titles[] = {"Дата", "Игрок", "Правило", "Источник",
+                            "Раздач", "Рейтинг", "Match%", "Ошибки",
+                            "EV loss", "Статус"};
+    for (int i = 0; i < 10; i++) {
+        GtkCellRenderer *r = gtk_cell_renderer_text_new();
+        GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(
+            titles[i], r, "text", i, nullptr);
+        if (i == 2) gtk_tree_view_column_set_expand(c, TRUE);
+        if (i == 0 || i == 3 || i == 9)
+            gtk_tree_view_column_set_min_width(c, 130);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(library_view_), c);
+    }
+    gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(library_view_), 10);
+    g_signal_connect(library_view_, "row-activated",
+                     G_CALLBACK(on_library_row_activated), this);
+    GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_container_add(GTK_CONTAINER(scroll), library_view_);
+    gtk_box_pack_start(GTK_BOX(library_page_), scroll, TRUE, TRUE, 0);
+
+    gtk_stack_add_named(GTK_STACK(stack_), library_page_, "library");
+}
+
 void App::build_ui() {
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css, kCss, -1, nullptr);
@@ -898,6 +973,7 @@ void App::build_ui() {
     build_progress_page();
     build_batch_page();
     build_stats_page();
+    build_library_page();
 
     // Hidden model widgets for settings (paths/threads are edited in a dialog).
     reviewer_entry_ = gtk_entry_new();
@@ -1713,6 +1789,152 @@ void App::adopt_report() {    if (last_player_ < 0 || !exists(log_path_) || !exi
     std::string out, err;
     if (!run_capture(args, out, err))
         dbg("adopt failed: " + (err.empty() ? out : err));
+}
+
+std::string utf8_lower_cpp(const std::string &s) {
+    gchar *l = g_utf8_strdown(s.c_str(), -1);
+    std::string out = l ? l : "";
+    g_free(l);
+    return out;
+}
+
+void App::show_library() {
+    load_library();
+    gtk_stack_set_visible_child_name(GTK_STACK(stack_), "library");
+    gtk_widget_show(topbar_);
+    gtk_widget_set_sensitive(back_button_, TRUE);
+    gtk_label_set_text(GTK_LABEL(top_title_), "База игр");
+}
+
+void App::load_library() {
+    std::string cli = default_mr_batch();
+    if (!exists(cli)) {
+        gtk_label_set_text(GTK_LABEL(library_summary_),
+                           "mr-batch не найден. Соберите tools/mr-batch.");
+        return;
+    }
+    std::vector<std::string> args = {cli, "library", "--json"};
+    std::string out, err;
+    if (!run_capture(args, out, err)) {
+        gtk_label_set_text(GTK_LABEL(library_summary_),
+                           ("Ошибка базы игр: " + (err.empty() ? out : err)).c_str());
+        return;
+    }
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(out);
+    } catch (const std::exception &e) {
+        gtk_label_set_text(GTK_LABEL(library_summary_), e.what());
+        return;
+    }
+    library_entries_.clear();
+    for (const auto &g : j["entries"]) {
+        LibraryEntry e;
+        e.date = g.value("played_at", "");
+        if (g.contains("player") && g["player"].is_object())
+            e.player = g["player"].value("name", "");
+        e.rule_raw = g.value("rule", "");
+        e.rule_display = localize_rule(e.rule_raw);
+        std::string sk = g["source"].value("kind", "");
+        if (sk == "html") e.source = "HTML";
+        else if (sk == "majsoul") e.source = "Mahjong Soul";
+        else if (sk == "mjai") e.source = "MJAI";
+        else if (sk == "tenhou") e.source = "Tenhou";
+        else e.source = sk;
+        int rounds = g.value("kyokus", 0);
+        e.rounds = rounds > 0 ? std::to_string(rounds) : "";
+        e.kind = g.value("kind", "game");
+        bool partial = g.value("partial", false);
+        if (e.kind == "log") {
+            e.status = "не разобрана";
+        } else if (partial) {
+            e.status = "частичная";
+        } else {
+            e.status = "обработана";
+        }
+        if (e.kind == "game") {
+            bool report_exists = g.value("report_exists", true);
+            if (!report_exists) e.status += " · нет отчёта";
+            if (g.contains("summary") && g["summary"].is_object()) {
+                auto sm = g["summary"];
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "%.0f", sm.value("rating", 0.0));
+                e.rating = buf;
+                std::snprintf(buf, sizeof(buf), "%.1f", sm.value("match_pct", 0.0));
+                e.match = buf;
+                e.errors = std::to_string(sm.value("disagree", 0));
+                std::snprintf(buf, sizeof(buf), "%.2f", sm.value("ev_loss_total", 0.0));
+                e.ev = buf;
+            }
+        }
+        e.report = g["source"].value("report", "");
+        e.log = g["source"].value("log", "");
+        if (e.source == "Tenhou" && e.log.find("majsoul-") != std::string::npos)
+            e.source = "Mahjong Soul";
+        e.source_path = g["source"].value("path", "");
+        e.search = utf8_lower_cpp(e.date + " " + e.player + " " + e.rule_raw + " " +
+                                  e.rule_display + " " + e.source + " " + e.status +
+                                  " " + e.source_path + " " + e.log);
+        library_entries_.push_back(e);
+    }
+    auto s = j["summary"];
+    std::string summary = "Игр: " + std::to_string(s.value("total", 0)) +
+                          " · обработано: " + std::to_string(s.value("processed", 0)) +
+                          " · частичных: " + std::to_string(s.value("partial", 0)) +
+                          " · не разобрано: " + std::to_string(s.value("unprocessed", 0));
+    gtk_label_set_text(GTK_LABEL(library_summary_), summary.c_str());
+    fill_library_store();
+}
+
+void App::fill_library_store() {
+    if (!library_store_) return;
+    gtk_list_store_clear(library_store_);
+    std::string query = library_search_
+                            ? utf8_lower_cpp(trimmed(gtk_entry_get_text(GTK_ENTRY(library_search_))))
+                            : "";
+    int filter = library_status_combo_
+                     ? gtk_combo_box_get_active(GTK_COMBO_BOX(library_status_combo_))
+                     : 0;
+    for (const auto &e : library_entries_) {
+        if (!query.empty() && e.search.find(query) == std::string::npos) continue;
+        bool is_log = e.kind == "log";
+        bool is_partial = e.status.rfind("частичная", 0) == 0;
+        if (filter == 1 && (is_log || is_partial)) continue;
+        if (filter == 2 && !is_partial) continue;
+        if (filter == 3 && !is_log) continue;
+        std::string tooltip = e.rule_raw;
+        if (!e.source_path.empty()) tooltip += "\n" + e.source_path;
+        if (!e.log.empty()) tooltip += "\n" + e.log;
+        GtkTreeIter it;
+        gtk_list_store_append(library_store_, &it);
+        gtk_list_store_set(
+            library_store_, &it, 0, e.date.c_str(), 1, e.player.c_str(), 2,
+            e.rule_display.c_str(), 3, e.source.c_str(), 4, e.rounds.c_str(), 5,
+            e.rating.c_str(), 6, e.match.c_str(), 7, e.errors.c_str(), 8,
+            e.ev.c_str(), 9, e.status.c_str(), 10, tooltip.c_str(), 11,
+            e.report.c_str(), 12, e.log.c_str(), 13, e.kind.c_str(), -1);
+    }
+}
+
+void App::open_library_row(GtkTreeIter *it) {
+    gchar *report = nullptr, *log = nullptr, *kind = nullptr;
+    gtk_tree_model_get(GTK_TREE_MODEL(library_store_), it, 11, &report, 12,
+                       &log, 13, &kind, -1);
+    std::string k = kind ? kind : "";
+    std::string r = report ? report : "";
+    std::string l = log ? log : "";
+    g_free(report);
+    g_free(log);
+    g_free(kind);
+    if (k == "game" && !r.empty() && exists(r)) {
+        open_report_file(r);
+        return;
+    }
+    if (!l.empty() && exists(l)) {
+        open_any_file(l);
+        return;
+    }
+    show_error("Не найден файл отчёта или лога для выбранной игры.");
 }
 
 void App::load_stats() {    std::string cli = default_mr_batch();
@@ -2697,6 +2919,7 @@ void App::show_home() { show_start(); }
 void App::show_report_file(const std::string &path) { open_report_file(path); }
 void App::open_batch_page() { show_batch(); }
 void App::open_stats_page() { show_stats(); }
+void App::open_library_page() { show_library(); }
 void App::queue_batch_path(const std::string &path) {
     batch_add_paths({path}, true);
 }
@@ -3139,8 +3362,35 @@ void App::on_open_batch(GtkButton *, gpointer user_data) {
 void App::on_open_stats(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->show_stats();
 }
+void App::on_open_library(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->show_library();
+}
 void App::on_stats_refresh(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->load_stats();
+}
+void App::on_library_refresh(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->load_library();
+}
+void App::on_library_filter_changed(GtkWidget *, gpointer user_data) {
+    static_cast<App *>(user_data)->fill_library_store();
+}
+void App::on_library_row_activated(GtkTreeView *view, GtkTreePath *path,
+                                   GtkTreeViewColumn *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkTreeIter it;
+    if (gtk_tree_model_get_iter(GTK_TREE_MODEL(self->library_store_), &it, path))
+        self->open_library_row(&it);
+}
+void App::on_library_open(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkTreeSelection *sel =
+        gtk_tree_view_get_selection(GTK_TREE_VIEW(self->library_view_));
+    GtkTreeModel *model = nullptr;
+    GtkTreeIter it;
+    if (gtk_tree_selection_get_selected(sel, &model, &it))
+        self->open_library_row(&it);
+    else
+        self->show_error("Выберите игру в таблице.");
 }
 
 void App::on_choose_log(GtkButton *, gpointer user_data) {
