@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtk/gtk.h>
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,17 +28,44 @@ struct Candidate {
     double pt_exp_total = 0.0;
 };
 
+struct TableDiscard {
+    std::string pai;
+    bool tsumogiri = false;
+    bool riichi = false;
+};
+
+struct TablePlayer {
+    std::string name;
+    std::vector<TableDiscard> discards;
+    std::vector<Fuuro> melds;
+    bool riichi = false;
+};
+
+struct TableState {
+    bool valid = false;
+    int player_id = 0;
+    int kyoku = 0;
+    int honba = 0;
+    int kyotaku = 0;
+    int oya = 0;
+    std::array<int, 4> scores{{0, 0, 0, 0}};
+    std::vector<std::string> dora;
+    std::array<TablePlayer, 4> players;
+};
+
 struct Entry {
     int junme = 0;
     int tiles_left = 0;
     int last_actor = 0;
     std::string tile;
+    bool at_opponent_kakan = false;
     std::vector<std::string> tehai;
     std::vector<Fuuro> fuuros;
     std::vector<Move> expected;
     std::vector<Move> actual;
     std::vector<Candidate> details;
     std::string acceptance;
+    TableState table;
 };
 
 struct Kyoku {
@@ -80,6 +108,7 @@ private:
     void rebuild_kyoku_list();
     void show_kyoku(int index, int scroll_ordinal = -1);
     GtkWidget *build_entry_card(const Entry &e) const;
+    GtkWidget *build_table_widget(const Entry &e) const;
     GtkWidget *build_candidate_row(const Candidate &c, double best,
                                    const Move &expected_move,
                                    const Move &actual_move) const;
@@ -90,6 +119,7 @@ private:
                                   gpointer user_data);
     static void on_filter_all(GtkButton *b, gpointer user_data);
     static void on_filter_errors(GtkButton *b, gpointer user_data);
+    static void on_toggle_table(GtkToggleButton *b, gpointer user_data);
     static void on_prev_error(GtkButton *b, gpointer user_data);
     static void on_next_error(GtkButton *b, gpointer user_data);
 
@@ -101,6 +131,8 @@ private:
     GtkWidget *kyoku_header_ = nullptr;
     GtkWidget *filter_all_ = nullptr;
     GtkWidget *filter_errors_ = nullptr;
+    GtkWidget *table_toggle_ = nullptr;
+    bool show_table_ = true;
     Report report_;
     int current_ = 0;
     bool errors_only_ = false;

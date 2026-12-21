@@ -13,3 +13,6 @@ GdkPixbuf *tile_pixbuf(const std::string &code, bool highlight = false);
 
 // Returns a GtkImage widget displaying the tile.
 GtkWidget *tile_image(const std::string &code, bool highlight = false);
+
+// Compact tile (20x28) for discards and melds in the table overview.
+GtkWidget *tile_image_small(const std::string &code, bool highlight = false);

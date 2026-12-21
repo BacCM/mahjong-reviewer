@@ -219,6 +219,8 @@ window { background-color: #f4f3ef; }
 .dropzone:hover { border-color: #a89f8b; background-color: #fffdf7; }
 .card { background-color: #ffffff; border: 1px solid #dedbd2; border-radius: 8px; padding: 10px; }
 .card:hover { border-color: #c6c0b2; }
+.table-state { background-color: #faf9f5; border: 1px solid #e1ded5; border-radius: 6px; padding: 5px 8px; }
+.table-state label { font-size: 12px; }
 .badge { border-radius: 10px; padding: 2px 10px; font-weight: bold; }
 .badge-agree { background-color: #1e8e3e; color: #ffffff; }
 .badge-tolerable { background-color: #f9ab00; color: #000000; }

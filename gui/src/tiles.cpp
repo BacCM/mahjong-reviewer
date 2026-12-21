@@ -169,6 +169,28 @@ std::unordered_map<std::string, GdkPixbuf *> &cache() {
     return c;
 }
 
+std::unordered_map<std::string, GdkPixbuf *> &small_cache() {
+    static std::unordered_map<std::string, GdkPixbuf *> c;
+    return c;
+}
+
+std::string tile_tooltip(const std::string &code) {
+    std::string name;
+    if (code.size() >= 2 && code[0] >= '1' && code[0] <= '9') {
+        char suit = code[1];
+        const char *s = suit == 'm' ? "ман" : suit == 'p' ? "пин" : "соу";
+        name = std::string(1, code[0]) + " " + s;
+        if (code.size() >= 3 && code[2] == 'r') name += " (красная)";
+    } else if (code == "E") name = "Восточный ветер";
+    else if (code == "S") name = "Южный ветер";
+    else if (code == "W") name = "Западный ветер";
+    else if (code == "N") name = "Северный ветер";
+    else if (code == "P") name = "Белый дракон";
+    else if (code == "F") name = "Зелёный дракон";
+    else if (code == "C") name = "Красный дракон";
+    return name;
+}
+
 } // namespace
 
 void tile_set_large(bool large) {
@@ -177,6 +199,9 @@ void tile_set_large(bool large) {
     for (auto &kv : cache())
         if (kv.second) g_object_unref(kv.second);
     cache().clear();
+    for (auto &kv : small_cache())
+        if (kv.second) g_object_unref(kv.second);
+    small_cache().clear();
 }
 
 int tile_pixel_width() { return tile_w(); }
@@ -196,19 +221,27 @@ GtkWidget *tile_image(const std::string &code, bool highlight) {
     GtkWidget *img = gtk_image_new_from_pixbuf(tile_pixbuf(code, highlight));
     gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
 
-    std::string name;
-    if (code.size() >= 2 && code[0] >= '1' && code[0] <= '9') {
-        char suit = code[1];
-        const char *s = suit == 'm' ? "ман" : suit == 'p' ? "пин" : "соу";
-        name = std::string(1, code[0]) + " " + s;
-        if (code.size() >= 3 && code[2] == 'r') name += " (красная)";
-    } else if (code == "E") name = "Восточный ветер";
-    else if (code == "S") name = "Южный ветер";
-    else if (code == "W") name = "Западный ветер";
-    else if (code == "N") name = "Северный ветер";
-    else if (code == "P") name = "Белый дракон";
-    else if (code == "F") name = "Зелёный дракон";
-    else if (code == "C") name = "Красный дракон";
+    std::string name = tile_tooltip(code);
+    if (!name.empty()) gtk_widget_set_tooltip_text(img, name.c_str());
+    return img;
+}
+
+GtkWidget *tile_image_small(const std::string &code, bool highlight) {
+    std::string key = code + (highlight ? "#hl" : "") + (g_large ? "#L" : "#S");
+    auto &c = small_cache();
+    auto it = c.find(key);
+    GdkPixbuf *pb = nullptr;
+    if (it != c.end()) {
+        pb = it->second;
+    } else {
+        GdkPixbuf *src = tile_pixbuf(code, highlight);
+        pb = src ? gdk_pixbuf_scale_simple(src, 20, 28, GDK_INTERP_BILINEAR)
+                 : nullptr;
+        c[key] = pb;
+    }
+    GtkWidget *img = gtk_image_new_from_pixbuf(pb);
+    gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+    std::string name = tile_tooltip(code);
     if (!name.empty()) gtk_widget_set_tooltip_text(img, name.c_str());
     return img;
 }

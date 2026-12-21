@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 using json = nlohmann::json;
@@ -51,6 +52,9 @@ void parse_entry(const json &j, Entry &e) {
     e.last_actor = (int)num_or(j, "last_actor");
     e.tile = str_or(j, "tile");
     e.acceptance = str_or(j, "acceptance");
+    auto kakan = j.find("at_opponent_kakan");
+    if (kakan != j.end() && kakan->is_boolean())
+        e.at_opponent_kakan = kakan->get<bool>();
 
     if (j.contains("state")) {
         const auto &st = j["state"];
@@ -207,6 +211,212 @@ std::string move_label(const Move &m) {
     return m.type;
 }
 
+namespace {
+
+int bakaze_index(const std::string &s) {
+    if (s.empty()) return 0;
+    if (s[0] == 'S') return 1;
+    if (s[0] == 'W') return 2;
+    if (s[0] == 'N') return 3;
+    return 0;
+}
+
+void remove_called_discard(TablePlayer &p, const std::string &pai) {
+    for (int i = (int)p.discards.size() - 1; i >= 0; --i) {
+        if (p.discards[i].pai == pai) {
+            p.discards.erase(p.discards.begin() + i);
+            return;
+        }
+    }
+}
+
+std::vector<std::string> string_array(const json &j, const char *key) {
+    std::vector<std::string> out;
+    auto it = j.find(key);
+    if (it != j.end() && it->is_array()) {
+        for (const auto &v : *it)
+            if (v.is_string()) out.push_back(v.get<std::string>());
+    }
+    return out;
+}
+
+struct TableSnap {
+    int junme = 0;
+    int last_actor = -1;
+    std::string tile;
+    bool kakan = false;
+    TableState table;
+};
+
+void parse_mjai_tables(const json &j, Report &out) {
+    auto log_it = j.find("mjai_log");
+    if (log_it == j.end() || !log_it->is_array()) return;
+    std::array<std::string, 4> names;
+    for (int i = 0; i < 4; i++) names[i] = "Игрок " + std::to_string(i + 1);
+    TableState cur;
+    std::array<bool, 4> pending_riichi{{false, false, false, false}};
+    std::map<int, std::vector<TableSnap>> snaps;
+    int junme = 0;
+
+    auto add_snap = [&](int last_actor, const std::string &tile, bool kakan) {
+        if (!cur.valid) return;
+        TableSnap s;
+        s.junme = junme;
+        s.last_actor = last_actor;
+        s.tile = tile;
+        s.kakan = kakan;
+        s.table = cur;
+        snaps[cur.kyoku].push_back(std::move(s));
+    };
+
+    for (const auto &ev : *log_it) {
+        if (!ev.is_object()) continue;
+        std::string type = str_or(ev, "type");
+        if (type == "start_game") {
+            auto ns = string_array(ev, "names");
+            for (int i = 0; i < 4 && i < (int)ns.size(); i++) names[i] = ns[i];
+        } else if (type == "start_kyoku") {
+            cur = TableState{};
+            cur.valid = true;
+            cur.player_id = out.player_id;
+            int bk = bakaze_index(str_or(ev, "bakaze"));
+            int kn = (int)num_or(ev, "kyoku", 1);
+            cur.kyoku = bk * 4 + (kn > 0 ? kn - 1 : 0);
+            cur.honba = (int)num_or(ev, "honba");
+            cur.kyotaku = (int)num_or(ev, "kyotaku");
+            cur.oya = (int)num_or(ev, "oya");
+            auto sc = ev.find("scores");
+            if (sc != ev.end() && sc->is_array()) {
+                for (int i = 0; i < 4 && i < (int)sc->size(); i++)
+                    if ((*sc)[i].is_number())
+                        cur.scores[i] = (int)(*sc)[i].get<double>();
+            }
+            std::string dm = str_or(ev, "dora_marker");
+            if (!dm.empty()) cur.dora.push_back(dm);
+            for (int i = 0; i < 4; i++) {
+                cur.players[i] = TablePlayer{};
+                cur.players[i].name = names[i];
+            }
+            for (int i = 0; i < 4; i++) pending_riichi[i] = false;
+            junme = 0;
+        } else if (!cur.valid) {
+            continue;
+        } else if (type == "tsumo") {
+            int actor = (int)num_or(ev, "actor", -1);
+            std::string pai = str_or(ev, "pai");
+            if (actor == out.player_id) {
+                junme++;
+                add_snap(actor, pai, false);
+            }
+        } else if (type == "dahai") {
+            int actor = (int)num_or(ev, "actor", -1);
+            if (actor < 0 || actor > 3) continue;
+            std::string pai = str_or(ev, "pai");
+            TableDiscard d;
+            d.pai = pai;
+            auto tg = ev.find("tsumogiri");
+            d.tsumogiri = tg != ev.end() && tg->is_boolean() && tg->get<bool>();
+            d.riichi = pending_riichi[actor];
+            pending_riichi[actor] = false;
+            cur.players[actor].discards.push_back(d);
+            if (actor != out.player_id) add_snap(actor, pai, false);
+        } else if (type == "chi" || type == "pon" || type == "daiminkan") {
+            int actor = (int)num_or(ev, "actor", -1);
+            int target = (int)num_or(ev, "target", -1);
+            std::string pai = str_or(ev, "pai");
+            if (target >= 0 && target < 4)
+                remove_called_discard(cur.players[target], pai);
+            if (actor >= 0 && actor < 4) {
+                Fuuro f;
+                f.type = type;
+                f.pai = pai;
+                f.consumed = string_array(ev, "consumed");
+                cur.players[actor].melds.push_back(std::move(f));
+                if (actor == out.player_id && (type == "chi" || type == "pon"))
+                    junme++;
+            }
+        } else if (type == "ankan") {
+            int actor = (int)num_or(ev, "actor", -1);
+            if (actor >= 0 && actor < 4) {
+                Fuuro f;
+                f.type = "ankan";
+                f.consumed = string_array(ev, "consumed");
+                cur.players[actor].melds.push_back(std::move(f));
+            }
+        } else if (type == "kakan") {
+            int actor = (int)num_or(ev, "actor", -1);
+            if (actor < 0 || actor > 3) continue;
+            std::string pai = str_or(ev, "pai");
+            auto consumed = string_array(ev, "consumed");
+            bool upgraded = false;
+            for (auto &m : cur.players[actor].melds) {
+                if (m.type == "pon" && m.pai == pai) {
+                    m.type = "kakan";
+                    m.consumed = consumed;
+                    upgraded = true;
+                    break;
+                }
+            }
+            if (!upgraded) {
+                Fuuro f;
+                f.type = "kakan";
+                f.pai = pai;
+                f.consumed = consumed;
+                cur.players[actor].melds.push_back(std::move(f));
+            }
+            if (actor != out.player_id) add_snap(actor, pai, true);
+        } else if (type == "dora") {
+            std::string dm = str_or(ev, "dora_marker");
+            if (!dm.empty()) cur.dora.push_back(dm);
+        } else if (type == "reach") {
+            int actor = (int)num_or(ev, "actor", -1);
+            if (actor >= 0 && actor < 4) {
+                pending_riichi[actor] = true;
+                cur.players[actor].riichi = true;
+            }
+        } else if (type == "reach_accepted") {
+            int actor = (int)num_or(ev, "actor", -1);
+            if (actor >= 0 && actor < 4) {
+                cur.players[actor].riichi = true;
+                pending_riichi[actor] = false;
+            }
+        }
+    }
+
+    for (Kyoku &k : out.kyokus) {
+        auto it = snaps.find(k.kyoku);
+        if (it == snaps.end()) continue;
+        const auto &list = it->second;
+        size_t pos = 0;
+        for (Entry &e : k.entries) {
+            int found = -1;
+            for (size_t i = pos; i < list.size(); ++i) {
+                const auto &s = list[i];
+                if (s.last_actor == e.last_actor && s.tile == e.tile &&
+                    s.kakan == e.at_opponent_kakan && s.junme == e.junme) {
+                    found = (int)i;
+                    break;
+                }
+            }
+            if (found < 0) {
+                for (size_t i = pos; i < list.size(); ++i) {
+                    const auto &s = list[i];
+                    if (s.last_actor == e.last_actor && s.tile == e.tile &&
+                        s.kakan == e.at_opponent_kakan) {
+                        found = (int)i;
+                        break;
+                    }
+                }
+            }
+            if (found < 0) continue;
+            e.table = list[found].table;
+            pos = (size_t)found + 1;
+        }
+    }
+}
+
+} // namespace
+
 bool load_report(const std::string &path, Report &out, std::string &error) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -248,6 +458,7 @@ bool load_report(const std::string &path, Report &out, std::string &error) {
                 out.kyokus.push_back(std::move(k));
             }
         }
+        parse_mjai_tables(j, out);
     } catch (const std::exception &e) {
         error = std::string("некорректная структура отчёта: ") + e.what();
         return false;
@@ -291,6 +502,12 @@ void ReportView::build_shell() {
     g_signal_connect(next, "clicked", G_CALLBACK(on_next_error), this);
     gtk_box_pack_start(GTK_BOX(toolbar), prev, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), next, FALSE, FALSE, 0);
+    table_toggle_ = gtk_toggle_button_new_with_label("Стол");
+    gtk_widget_set_tooltip_text(
+        table_toggle_, "Показывать сбросы, сеты, риичи и очки игроков");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(table_toggle_), TRUE);
+    g_signal_connect(table_toggle_, "toggled", G_CALLBACK(on_toggle_table), this);
+    gtk_box_pack_start(GTK_BOX(toolbar), table_toggle_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root_), toolbar, FALSE, FALSE, 0);
 
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -585,10 +802,107 @@ void ReportView::on_prev_error(GtkButton *, gpointer user_data) {
     static_cast<ReportView *>(user_data)->prev_error();
 }
 
+void ReportView::on_toggle_table(GtkToggleButton *b, gpointer user_data) {
+    ReportView *self = static_cast<ReportView *>(user_data);
+    self->show_table_ = gtk_toggle_button_get_active(b);
+    if (self->current_ >= 0) self->show_kyoku(self->current_);
+}
+
 void ReportView::on_next_error(GtkButton *, gpointer user_data) {
     static_cast<ReportView *>(user_data)->next_error();
 }
 
+
+namespace {
+
+std::string esc_markup(const std::string &s) {
+    gchar *e = g_markup_escape_text(s.c_str(), -1);
+    std::string r = e ? e : "";
+    g_free(e);
+    return r;
+}
+
+GtkWidget *small_meld_widget(const Fuuro &f) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    if (f.type != "ankan" && !f.pai.empty())
+        gtk_box_pack_start(GTK_BOX(box), tile_image_small(f.pai), FALSE, FALSE, 0);
+    for (const auto &c : f.consumed)
+        gtk_box_pack_start(GTK_BOX(box), tile_image_small(c), FALSE, FALSE, 0);
+    return box;
+}
+
+} // namespace
+
+GtkWidget *ReportView::build_table_widget(const Entry &e) const {
+    const TableState &t = e.table;
+    if (!show_table_ || !t.valid) return nullptr;
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_style_context_add_class(gtk_widget_get_style_context(box), "table-state");
+
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    std::ostringstream hs;
+    hs << "<b>Стол</b> · " << kyoku_label(t.kyoku) << " · хонба " << t.honba;
+    if (t.kyotaku > 0) hs << " · киотаку " << t.kyotaku;
+    if (t.oya >= 0 && t.oya < 4 && !t.players[t.oya].name.empty())
+        hs << " · дилер: " << esc_markup(t.players[t.oya].name);
+    GtkWidget *hl = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(hl), hs.str().c_str());
+    gtk_label_set_xalign(GTK_LABEL(hl), 0.0);
+    gtk_box_pack_start(GTK_BOX(head), hl, FALSE, FALSE, 0);
+    if (!t.dora.empty()) {
+        gtk_box_pack_start(GTK_BOX(head), dim_label("Дора:"), FALSE, FALSE, 0);
+        for (const auto &d : t.dora)
+            gtk_box_pack_start(GTK_BOX(head), tile_image_small(d), FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(box), head, FALSE, FALSE, 0);
+
+    int pid = t.player_id;
+    const char *roles[4] = {"Вы", "Справа", "Напротив", "Слева"};
+    static const char *winds[4] = {"E", "S", "W", "N"};
+    for (int off = 0; off < 4; off++) {
+        int actor = (pid + off) % 4;
+        const TablePlayer &p = t.players[actor];
+        GtkWidget *pbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+
+        int wind = ((actor - t.oya) % 4 + 4) % 4;
+        std::ostringstream ls;
+        ls << "<b>" << winds[wind] << " · " << roles[off] << " · "
+           << esc_markup(p.name.empty() ? "—" : p.name) << "</b> · "
+           << t.scores[actor];
+        if (actor == t.oya) ls << " · дилер";
+        if (p.riichi)
+            ls << " · <span foreground=\"#b23a2f\"><b>риичи</b></span>";
+        GtkWidget *nl = gtk_label_new(nullptr);
+        gtk_label_set_markup(GTK_LABEL(nl), ls.str().c_str());
+        gtk_box_pack_start(GTK_BOX(line), nl, FALSE, FALSE, 0);
+
+        if (!p.melds.empty()) {
+            gtk_box_pack_start(GTK_BOX(line), dim_label("  Сеты:"), FALSE,
+                               FALSE, 0);
+            for (const auto &m : p.melds)
+                gtk_box_pack_start(GTK_BOX(line), small_meld_widget(m), FALSE,
+                                   FALSE, 0);
+        }
+        gtk_box_pack_start(GTK_BOX(pbox), line, FALSE, FALSE, 0);
+
+        GtkWidget *drow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        gtk_box_pack_start(GTK_BOX(drow), dim_label("Сбросы:"), FALSE, FALSE, 0);
+        if (p.discards.empty()) {
+            gtk_box_pack_start(GTK_BOX(drow), dim_label("—"), FALSE, FALSE, 0);
+        } else {
+            for (const auto &d : p.discards) {
+                GtkWidget *tile = tile_image_small(d.pai, d.riichi);
+                if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
+                gtk_box_pack_start(GTK_BOX(drow), tile, FALSE, FALSE, 0);
+            }
+        }
+        gtk_box_pack_start(GTK_BOX(pbox), drow, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), pbox, FALSE, FALSE, 0);
+    }
+    return box;
+}
 
 GtkWidget *ReportView::build_candidate_row(const Candidate &c, double best,
                                            const Move &expected_move,
@@ -643,6 +957,9 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
     gtk_label_set_markup(GTK_LABEL(title_label), title.str().c_str());
     gtk_box_pack_start(GTK_BOX(header), title_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(card), header, FALSE, FALSE, 0);
+
+    GtkWidget *table = build_table_widget(e);
+    if (table) gtk_box_pack_start(GTK_BOX(card), table, FALSE, FALSE, 0);
 
     // Hand
     GtkWidget *hand = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
