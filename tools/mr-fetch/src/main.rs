@@ -80,6 +80,131 @@ fn read_uid(args_uid: Option<&str>) -> Result<String, String> {
     ))
 }
 
+fn clean_secret(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string()
+}
+
+fn read_amae_token(arg: Option<&str>) -> String {
+    if let Some(t) = arg {
+        return clean_secret(t);
+    }
+    if let Some(t) = env_nonempty("MR_AMAE_TOKEN") {
+        return clean_secret(&t);
+    }
+    for name in ["amae-token.txt", "amae_token.txt"] {
+        let p = config_dir().join(name);
+        if let Ok(s) = fs::read_to_string(&p) {
+            let t = clean_secret(&s);
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    String::new()
+}
+
+fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<String>, String> {
+    let mirrors = [
+        "5-data.amae-koromo.com",
+        "1.data.amae-koromo.com",
+        "2.data.amae-koromo.com",
+        "4-data.amae-koromo.com",
+    ];
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let earliest_ms: u64 = 1_262_304_000_000;
+    let mut end_ms = now_ms;
+    let mut uuids: Vec<String> = Vec::new();
+    let mut pages = 0usize;
+    while uuids.len() < limit && end_ms > earliest_ms && pages < 100 {
+        pages += 1;
+        let path = format!(
+            "/api/v2/pl4/player_records/{player_id}/{end_ms}/{earliest_ms}?limit=100&mode=8.9.11.12.15.16&descending=true"
+        );
+        let mut headers: Vec<(&str, String)> = vec![
+            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".into()),
+            ("Accept", "application/json".into()),
+            ("Origin", "https://amae-koromo.sapk.ch".into()),
+            ("Referer", "https://amae-koromo.sapk.ch/".into()),
+        ];
+        if !token.is_empty() {
+            headers.push(("Authorization", format!("Bearer {token}")));
+        }
+        let mut last_err = String::new();
+        let mut body_opt: Option<String> = None;
+        for host in mirrors {
+            match ws::https_get(host, &path, &headers) {
+                Ok((status, body)) => {
+                    if status == 200 {
+                        body_opt = Some(body);
+                        break;
+                    }
+                    if body.contains("x-cap-token-required") || status == 429 {
+                        return Err(
+                            "amae-koromo требует CAP-токен (HTTP 429). Откройте страницу игрока \
+                             в браузере и скопируйте заголовок Authorization: Bearer … из запроса \
+                             player_records в amae-token.txt, либо используйте userscript."
+                                .into(),
+                        );
+                    }
+                    last_err = format!("{host}: HTTP {status}");
+                    if status >= 500 || status == 0 {
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{host}: {e}");
+                    continue;
+                }
+            }
+        }
+        let Some(body) = body_opt else {
+            return Err(format!("amae-koromo недоступен: {last_err}"));
+        };
+        let arr: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| format!("amae-koromo json: {e}"))?;
+        let Some(items) = arr.as_array() else {
+            return Err("amae-koromo: неожиданный ответ".into());
+        };
+        if items.is_empty() {
+            break;
+        }
+        let mut last_start: Option<u64> = None;
+        for item in items {
+            if let Some(u) = item.get("uuid").and_then(|v| v.as_str()) {
+                if !u.is_empty() && !uuids.iter().any(|x| x == u) {
+                    uuids.push(u.to_string());
+                    if uuids.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            if let Some(st) = item.get("startTime").and_then(|v| v.as_u64()) {
+                last_start = Some(match last_start {
+                    Some(prev) => prev.min(st),
+                    None => st,
+                });
+            }
+        }
+        let Some(st) = last_start else { break };
+        let next_end = st.saturating_mul(1000).saturating_sub(1);
+        if next_end >= end_ms || items.len() < 100 {
+            break;
+        }
+        end_ms = next_end;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    Ok(uuids)
+}
+
 fn read_device(device_arg: Option<&str>) -> Result<String, String> {
     if let Some(d) = device_arg {
         return Ok(d.trim().to_string());
@@ -167,6 +292,8 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut library_arg: Option<String> = None;
     let mut list_mode = false;
     let mut json_mode = false;
+    let mut amae_player: Option<String> = None;
+    let mut amae_token_arg: Option<String> = None;
     let mut count: usize = 20;
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0;
@@ -204,6 +331,20 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 count = args[i + 1].parse().unwrap_or(20);
                 i += 2;
             }
+            "--amae-player" if i + 1 < args.len() => {
+                amae_player = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--amae-token" if i + 1 < args.len() => {
+                amae_token_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--amae-token-file" if i + 1 < args.len() => {
+                if let Ok(s) = fs::read_to_string(&args[i + 1]) {
+                    amae_token_arg = Some(clean_secret(&s));
+                }
+                i += 2;
+            }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             _ => {
                 inputs.push(args[i].clone());
@@ -225,9 +366,26 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let uuids = collect_inputs(&inputs)?;
+    let mut uuids = collect_inputs(&inputs)?;
+    if let Some(pid) = &amae_player {
+        let amae_token = read_amae_token(amae_token_arg.as_deref());
+        let from_amae = amae_player_uuids(pid.trim(), &amae_token, count.max(1))?;
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({"event":"amae","player": pid, "games": from_amae.len()})
+            );
+        } else {
+            eprintln!("amae-koromo: найдено игр — {}", from_amae.len());
+        }
+        for u in from_amae {
+            if !uuids.iter().any(|x| x == &u) {
+                uuids.push(u);
+            }
+        }
+    }
     if uuids.is_empty() {
-        return Err("укажите ссылку/UUID реплея или файл со ссылками".into());
+        return Err("укажите ссылку/UUID реплея, файл со ссылками или --amae-player".into());
     }
     let lib = library_arg.map(PathBuf::from).unwrap_or_else(default_library);
     let logs_dir = lib.join("logs");
@@ -322,6 +480,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
 fn usage() {
     eprintln!("usage:");
     eprintln!("  mr-fetch majsoul [--token FILE] [--uid UID] [--out FILE] [--library DIR] URL|UUID|FILE...");
+    eprintln!("  mr-fetch majsoul --amae-player ID [--count N] [--amae-token TOKEN] [--library DIR]");
     eprintln!("  mr-fetch majsoul --list [--count N]");
 }
 

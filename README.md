@@ -197,6 +197,34 @@ majsoul-device.txt  # DeviceID из websdk/cache
 Скрипт не экспортирует токен основного аккаунта: он только перехватывает
 WebSocket-ответы списка игр на странице.
 
+### Список игр через индекс amae-koromo
+
+Публичный индекс `amae-koromo.sapk.ch` тоже умеет отдавать список игр
+игрока (`player_records`), но его API требует CAP-токен (`x-cap-token-required`)
+и ограничивает частоту запросов. Есть два способа:
+
+**A. Userscript на странице amae-koromo (без копирования токена)**
+- Добавьте в Tampermonkey `tools/majsoul-userscript/amae-history.user.js`.
+- Откройте страницу игрока на `amae-koromo.sapk.ch` (например
+  `/player/120152999/9`) и полистайте список игр.
+- Панель внизу покажет число найденных игр; «Скачать список» сохранит
+  `majsoul-games.txt`, который выбирается в диалоге «Mahjong Soul…» → «Из файла…».
+
+**B. Напрямую через API с Bearer-токеном**
+- В DevTools → Сеть на странице amae-koromo найдите запрос
+  `player_records` и скопируйте из заголовка `Authorization` значение после
+  `Bearer ` в `%LOCALAPPDATA%\mahjong-reviewer\amae-token.txt` (или передайте
+  через `--amae-token` / `MR_AMAE_TOKEN`; токен короткоживущий).
+- Затем:
+  ```bash
+  mr-fetch majsoul --amae-player 120152999 --count 20
+  ```
+  Команда получит UUID последних игр через `amae-koromo` и скачает их
+  запасным аккаунтом.
+
+Без токена amae-koromo вернёт HTTP 429 с требованием CAPTCHA — приложение
+покажет понятную ошибку.
+
 ## Статистика
 
 Старт → «Статистика»: сводка (игры, решения, средний рейтинг, match%, ошибки,

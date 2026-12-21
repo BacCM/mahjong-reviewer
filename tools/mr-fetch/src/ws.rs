@@ -161,17 +161,27 @@ fn decode_chunked(body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn https_post_json(host: &str, path: &str, headers: &[(&str, String)], body: &str) -> Result<String, String> {
+fn https_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
     let mut stream = connect_tls(host, 443)?;
     let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n",
-        body.as_bytes().len()
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
     );
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.as_bytes().len()));
+    }
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    req.push_str(body);
+    if let Some(b) = body {
+        req.push_str(b);
+    }
     stream
         .write_all(req.as_bytes())
         .and_then(|_| stream.flush())
@@ -184,16 +194,30 @@ fn https_post_json(host: &str, path: &str, headers: &[(&str, String)], body: &st
         return Err("http: no response headers".into());
     };
     let head = String::from_utf8_lossy(&raw[..head_end]);
-    let status = head.lines().next().unwrap_or("");
-    if !status.contains(" 200") {
-        return Err(format!("http {path}: {status}"));
-    }
+    let status_line = head.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let lower = head.to_lowercase();
     let mut body_bytes = raw[head_end + 4..].to_vec();
     if lower.contains("transfer-encoding: chunked") {
         body_bytes = decode_chunked(&body_bytes);
     }
-    Ok(String::from_utf8_lossy(&body_bytes).to_string())
+    Ok((status, String::from_utf8_lossy(&body_bytes).to_string()))
+}
+
+fn https_post_json(host: &str, path: &str, headers: &[(&str, String)], body: &str) -> Result<String, String> {
+    let (status, text) = https_request("POST", host, path, headers, Some(body))?;
+    if status != 200 {
+        return Err(format!("http {path}: status {status}"));
+    }
+    Ok(text)
+}
+
+pub fn https_get(host: &str, path: &str, headers: &[(&str, String)]) -> Result<(u16, String), String> {
+    https_request("GET", host, path, headers, None)
 }
 
 /// Exchanges the Yostar account token for a short-lived Majsoul login code.
