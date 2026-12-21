@@ -511,6 +511,13 @@ void browse_for_entry(GtkButton *, gpointer entry_ptr) {
 
 } // namespace
 
+gint sort_text_col(GtkTreeModel *model, GtkTreeIter *a, GtkTreeIter *b,
+                   gpointer data);
+gint sort_num_col(GtkTreeModel *model, GtkTreeIter *a, GtkTreeIter *b,
+                  gpointer data);
+gint sort_status_col(GtkTreeModel *model, GtkTreeIter *a, GtkTreeIter *b,
+                     gpointer data);
+
 App::App() {
     migrate_legacy_home();
     if (g_getenv("MR_DEBUG")) g_log_set_default_handler(log_handler, nullptr);
@@ -882,23 +889,41 @@ void App::build_stats_page() {
     g_signal_connect(stats_chart_, "draw", G_CALLBACK(on_stats_draw), this);
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_chart_, FALSE, FALSE, 0);
 
-    stats_store_ = gtk_list_store_new(8, G_TYPE_STRING, G_TYPE_STRING,
+    stats_store_ = gtk_list_store_new(9, G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
-                                      G_TYPE_STRING, G_TYPE_STRING);
+                                      G_TYPE_STRING, G_TYPE_STRING,
+                                      G_TYPE_STRING);
     stats_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(stats_store_));
     gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(stats_view_), 6);
     g_signal_connect(stats_view_, "row-activated",
                      G_CALLBACK(on_stats_row_activated), this);
-    const char *titles[] = {"Дата", "Правило", "Рейтинг", "Match%", "Ошибки",
-                            "EV loss"};
-    for (int i = 0; i < 6; i++) {
+    GtkTreeSortable *stats_sort = GTK_TREE_SORTABLE(stats_store_);
+    int stats_text_cols[] = {0, 1};
+    for (int c : stats_text_cols)
+        gtk_tree_sortable_set_sort_func(stats_sort, c, sort_text_col,
+                                        GINT_TO_POINTER(c), nullptr);
+    int stats_num_cols[] = {2, 3, 4, 5, 8};
+    for (int c : stats_num_cols)
+        gtk_tree_sortable_set_sort_func(stats_sort, c, sort_num_col,
+                                        GINT_TO_POINTER(c), nullptr);
+    struct StatsCol { const char *title; int model_col; bool expand; int min_w; };
+    const StatsCol stats_cols[] = {
+        {"Дата", 0, false, 0},     {"Правило", 1, true, 0},
+        {"Место", 8, false, 55},   {"Рейтинг", 2, false, 0},
+        {"Match%", 3, false, 0},   {"Ошибки", 4, false, 0},
+        {"EV loss", 5, false, 0},
+    };
+    for (const auto &spec : stats_cols) {
         GtkCellRenderer *r = gtk_cell_renderer_text_new();
         GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(
-            titles[i], r, "text", i, nullptr);
-        if (i == 1) gtk_tree_view_column_set_expand(c, TRUE);
+            spec.title, r, "text", spec.model_col, nullptr);
+        if (spec.expand) gtk_tree_view_column_set_expand(c, TRUE);
+        if (spec.min_w > 0) gtk_tree_view_column_set_min_width(c, spec.min_w);
+        gtk_tree_view_column_set_sort_column_id(c, spec.model_col);
         gtk_tree_view_append_column(GTK_TREE_VIEW(stats_view_), c);
     }
+    gtk_tree_sortable_set_sort_column_id(stats_sort, 0, GTK_SORT_DESCENDING);
     GtkWidget *scroll = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_container_add(GTK_CONTAINER(scroll), stats_view_);
     gtk_box_pack_start(GTK_BOX(stats_page_), scroll, TRUE, TRUE, 0);
@@ -943,23 +968,41 @@ void App::build_library_page() {
     gtk_box_pack_start(GTK_BOX(library_page_), library_summary_, FALSE, FALSE, 0);
 
     library_store_ = gtk_list_store_new(
-        14, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        15, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING);
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     library_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(library_store_));
-    const char *titles[] = {"Дата", "Игрок", "Правило", "Источник",
-                            "Раздач", "Рейтинг", "Match%", "Ошибки",
-                            "EV loss", "Статус"};
-    for (int i = 0; i < 10; i++) {
+    GtkTreeSortable *lib_sort = GTK_TREE_SORTABLE(library_store_);
+    int lib_text_cols[] = {0, 1, 2, 3};
+    for (int c : lib_text_cols)
+        gtk_tree_sortable_set_sort_func(lib_sort, c, sort_text_col,
+                                        GINT_TO_POINTER(c), nullptr);
+    gtk_tree_sortable_set_sort_func(lib_sort, 9, sort_status_col,
+                                    GINT_TO_POINTER(9), nullptr);
+    int lib_num_cols[] = {4, 5, 6, 7, 8, 14};
+    for (int c : lib_num_cols)
+        gtk_tree_sortable_set_sort_func(lib_sort, c, sort_num_col,
+                                        GINT_TO_POINTER(c), nullptr);
+    struct LibCol { const char *title; int model_col; bool expand; int min_w; };
+    const LibCol lib_cols[] = {
+        {"Дата", 0, false, 130},     {"Игрок", 1, false, 0},
+        {"Место", 14, false, 55},    {"Правило", 2, true, 0},
+        {"Источник", 3, false, 130},{"Раздач", 4, false, 0},
+        {"Рейтинг", 5, false, 0},    {"Match%", 6, false, 0},
+        {"Ошибки", 7, false, 0},     {"EV loss", 8, false, 0},
+        {"Статус", 9, false, 130},
+    };
+    for (const auto &spec : lib_cols) {
         GtkCellRenderer *r = gtk_cell_renderer_text_new();
         GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(
-            titles[i], r, "text", i, nullptr);
-        if (i == 2) gtk_tree_view_column_set_expand(c, TRUE);
-        if (i == 0 || i == 3 || i == 9)
-            gtk_tree_view_column_set_min_width(c, 130);
+            spec.title, r, "text", spec.model_col, nullptr);
+        if (spec.expand) gtk_tree_view_column_set_expand(c, TRUE);
+        if (spec.min_w > 0) gtk_tree_view_column_set_min_width(c, spec.min_w);
+        gtk_tree_view_column_set_sort_column_id(c, spec.model_col);
         gtk_tree_view_append_column(GTK_TREE_VIEW(library_view_), c);
     }
+    gtk_tree_sortable_set_sort_column_id(lib_sort, 0, GTK_SORT_DESCENDING);
     gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(library_view_), 10);
     g_signal_connect(library_view_, "row-activated",
                      G_CALLBACK(on_library_row_activated), this);
@@ -1887,6 +1930,74 @@ std::string utf8_lower_cpp(const std::string &s) {
     return out;
 }
 
+int compare_utf8_ci(const std::string &a, const std::string &b) {
+    gchar *la = g_utf8_strdown(a.c_str(), -1);
+    gchar *lb = g_utf8_strdown(b.c_str(), -1);
+    int r = g_utf8_collate(la ? la : "", lb ? lb : "");
+    g_free(la);
+    g_free(lb);
+    return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
+gint sort_text_col(GtkTreeModel *model, GtkTreeIter *a, GtkTreeIter *b,
+                   gpointer data) {
+    int col = GPOINTER_TO_INT(data);
+    gchar *sa = nullptr, *sb = nullptr;
+    gtk_tree_model_get(model, a, col, &sa, -1);
+    gtk_tree_model_get(model, b, col, &sb, -1);
+    std::string x = sa ? sa : "", y = sb ? sb : "";
+    g_free(sa);
+    g_free(sb);
+    return compare_utf8_ci(x, y);
+}
+
+double parse_sort_number(const std::string &s) {
+    if (s.empty() || s == "—") return 1e300;
+    std::string t = s;
+    for (char &c : t)
+        if (c == ',') c = '.';
+    char *end = nullptr;
+    double v = g_ascii_strtod(t.c_str(), &end);
+    if (end == t.c_str()) return 1e300;
+    return v;
+}
+
+gint sort_num_col(GtkTreeModel *model, GtkTreeIter *a, GtkTreeIter *b,
+                  gpointer data) {
+    int col = GPOINTER_TO_INT(data);
+    gchar *sa = nullptr, *sb = nullptr;
+    gtk_tree_model_get(model, a, col, &sa, -1);
+    gtk_tree_model_get(model, b, col, &sb, -1);
+    double x = parse_sort_number(sa ? sa : "");
+    double y = parse_sort_number(sb ? sb : "");
+    g_free(sa);
+    g_free(sb);
+    if (x < y) return -1;
+    if (x > y) return 1;
+    return 0;
+}
+
+int status_sort_rank(const std::string &s) {
+    if (s.rfind("обработана", 0) == 0) return 0;
+    if (s.rfind("частичная", 0) == 0) return 1;
+    if (s.rfind("не разобрана", 0) == 0) return 2;
+    return 3;
+}
+
+gint sort_status_col(GtkTreeModel *model, GtkTreeIter *a, GtkTreeIter *b,
+                     gpointer data) {
+    int col = GPOINTER_TO_INT(data);
+    gchar *sa = nullptr, *sb = nullptr;
+    gtk_tree_model_get(model, a, col, &sa, -1);
+    gtk_tree_model_get(model, b, col, &sb, -1);
+    std::string x = sa ? sa : "", y = sb ? sb : "";
+    g_free(sa);
+    g_free(sb);
+    int rx = status_sort_rank(x), ry = status_sort_rank(y);
+    if (rx != ry) return rx < ry ? -1 : 1;
+    return compare_utf8_ci(x, y);
+}
+
 void App::show_library() {
     load_library();
     set_back_target(BackTarget::Home);
@@ -1923,6 +2034,10 @@ void App::load_library() {
         e.date = g.value("played_at", "");
         if (g.contains("player") && g["player"].is_object())
             e.player = g["player"].value("name", "");
+        if (g.contains("place") && g["place"].is_number_integer())
+            e.place = std::to_string(g["place"].get<int>());
+        else
+            e.place = "—";
         e.rule_raw = g.value("rule", "");
         e.rule_display = localize_rule(e.rule_raw);
         std::string sk = g["source"].value("kind", "");
@@ -1962,9 +2077,10 @@ void App::load_library() {
         if (e.source == "Tenhou" && e.log.find("majsoul-") != std::string::npos)
             e.source = "Mahjong Soul";
         e.source_path = g["source"].value("path", "");
-        e.search = utf8_lower_cpp(e.date + " " + e.player + " " + e.rule_raw + " " +
-                                  e.rule_display + " " + e.source + " " + e.status +
-                                  " " + e.source_path + " " + e.log);
+        e.search = utf8_lower_cpp(e.date + " " + e.player + " " + e.place + " " +
+                                  e.rule_raw + " " + e.rule_display + " " +
+                                  e.source + " " + e.status + " " + e.source_path +
+                                  " " + e.log);
         library_entries_.push_back(e);
     }
     auto s = j["summary"];
@@ -2002,7 +2118,8 @@ void App::fill_library_store() {
             e.rule_display.c_str(), 3, e.source.c_str(), 4, e.rounds.c_str(), 5,
             e.rating.c_str(), 6, e.match.c_str(), 7, e.errors.c_str(), 8,
             e.ev.c_str(), 9, e.status.c_str(), 10, tooltip.c_str(), 11,
-            e.report.c_str(), 12, e.log.c_str(), 13, e.kind.c_str(), -1);
+            e.report.c_str(), 12, e.log.c_str(), 13, e.kind.c_str(), 14,
+            e.place.c_str(), -1);
     }
 }
 
@@ -2103,13 +2220,17 @@ void App::load_stats() {    std::string cli = default_mr_batch();
         std::string ev = std::to_string(sm.value("ev_loss_total", 0.0));
         std::string raw_rule = g.value("rule", "");
         std::string rule = localize_rule(raw_rule);
+        std::string place = "—";
+        if (g.contains("place") && g["place"].is_number_integer())
+            place = std::to_string(g["place"].get<int>());
         std::string tooltip = "Двойной клик — открыть анализ\n" + raw_rule;
         gtk_list_store_set(stats_store_, &it, 0,
                            g.value("played_at", "").c_str(), 1,
                            rule.c_str(), 2, rating.c_str(), 3,
                            match.c_str(), 4, errors.c_str(), 5, ev.c_str(), 6,
                            tooltip.c_str(), 7,
-                           g.value("cache_key", "").c_str(), -1);
+                           g.value("cache_key", "").c_str(), 8,
+                           place.c_str(), -1);
     }
     stats_bars_.clear();
     for (const auto &k : j["by_kyoku"]) {

@@ -13,6 +13,7 @@ struct LibraryEntry {
     std::string cache_key;
     std::string date;
     std::string player;
+    std::string place;
     std::string rule_raw;
     std::string rule_display;
     std::string source;

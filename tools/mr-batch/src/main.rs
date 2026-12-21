@@ -440,6 +440,86 @@ fn kyoku_count(log: &Value) -> usize {
         .unwrap_or(0)
 }
 
+fn final_scores_from_sc(log: &Value) -> Option<Vec<i64>> {
+    let arr = log.get("sc")?.as_array()?;
+    let mut scores = Vec::new();
+    let mut i = 0;
+    while i < arr.len() {
+        let s = arr[i]
+            .as_i64()
+            .or_else(|| arr[i].as_f64().map(|v| v.round() as i64))?;
+        scores.push(s);
+        i += 2;
+    }
+    if scores.len() >= 2 { Some(scores) } else { None }
+}
+
+fn final_scores(log: &Value) -> Option<Vec<i64>> {
+    if let Some(scores) = final_scores_from_sc(log) {
+        return Some(scores);
+    }
+    let kyokus = log.get("log")?.as_array()?;
+    let last = kyokus.last()?.as_array()?;
+    let start = last.get(1)?.as_array()?;
+    let result = last.last()?.as_array()?;
+    let deltas = result.get(1).and_then(|v| v.as_array());
+    let mut scores = Vec::with_capacity(start.len());
+    for (i, v) in start.iter().enumerate() {
+        let s = v.as_i64()?;
+        let d = deltas
+            .and_then(|a| a.get(i))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        scores.push(s + d);
+    }
+    if scores.len() >= 2 { Some(scores) } else { None }
+}
+
+fn final_place(log: &Value, player: u8) -> Option<usize> {
+    let scores = final_scores(log)?;
+    let p = player as usize;
+    if p >= scores.len() {
+        return None;
+    }
+    let mine = scores[p];
+    let mut place = 1usize;
+    for (i, &s) in scores.iter().enumerate() {
+        if i == p {
+            continue;
+        }
+        if s > mine || (s == mine && i < p) {
+            place += 1;
+        }
+    }
+    Some(place)
+}
+
+fn resolve_game_log_path(v: &Value, logs_dir: &Path) -> PathBuf {
+    let source_log = v["source"]["log"].as_str().unwrap_or("");
+    let mut log_path = PathBuf::from(source_log);
+    if let Some(fname) = log_path.file_name() {
+        let cand = logs_dir.join(fname);
+        if cand.is_file() {
+            log_path = cand;
+        }
+    }
+    log_path
+}
+
+fn game_place(v: &Value, logs_dir: &Path) -> Value {
+    let Some(player) = v["player"]["id"].as_u64() else {
+        return Value::Null;
+    };
+    let log_path = resolve_game_log_path(v, logs_dir);
+    match read_json(&log_path) {
+        Ok(log) => match final_place(&log, player as u8) {
+            Some(p) => json!(p),
+            None => Value::Null,
+        },
+        Err(_) => Value::Null,
+    }
+}
+
 fn names_of(log: &Value) -> Vec<String> {    log.get("name")
         .and_then(|v| v.as_array())
         .map(|a| {
@@ -1559,6 +1639,7 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     }
     let lib = library_dir(lib_arg.as_deref());
     let dir = lib.join("games");
+    let logs_dir = lib.join("logs");
     let mut games = Vec::new();
     if let Ok(rd) = fs::read_dir(&dir) {
         for e in rd.flatten() {
@@ -1622,11 +1703,13 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         let light: Vec<Value> = games
             .iter()
             .map(|g| {
+                let place = game_place(g, &logs_dir);
                 json!({
                     "cache_key": g.get("cache_key"),
                     "played_at": g.get("played_at"),
                     "rule": g.get("rule"),
                     "player": g.get("player"),
+                    "place": place,
                     "partial": g.get("partial"),
                     "summary": g.get("summary"),
                     "source": g.get("source"),
@@ -1710,16 +1793,11 @@ fn cmd_library(args: &[String]) -> Result<(), String> {
                 })
                 .unwrap_or_default();
             let source_log = v["source"]["log"].as_str().unwrap_or("").to_string();
-            let mut log_path = PathBuf::from(&source_log);
-            if let Some(fname) = log_path.file_name() {
-                let cand = logs_dir.join(fname);
-                if cand.is_file() {
-                    log_path = cand;
-                }
-            }
+            let log_path = resolve_game_log_path(&v, &logs_dir);
             if !source_log.is_empty() {
                 referenced.insert(path_key(&log_path));
             }
+            let place = game_place(&v, &logs_dir);
             let key_report = reports_dir.join(format!("{key}.json"));
             let report_path = if key_report.is_file() {
                 key_report
@@ -1741,6 +1819,7 @@ fn cmd_library(args: &[String]) -> Result<(), String> {
                 "played_at": v.get("played_at").cloned().unwrap_or(json!("")),
                 "rule": v.get("rule").cloned().unwrap_or(json!("")),
                 "player": v.get("player").cloned().unwrap_or(Value::Null),
+                "place": place,
                 "summary": v.get("summary").cloned().unwrap_or(Value::Null),
                 "partial": is_partial,
                 "kyokus": v.get("kyokus").and_then(|k| k.as_array()).map(|a| a.len()).unwrap_or(0),
@@ -1796,6 +1875,7 @@ fn cmd_library(args: &[String]) -> Result<(), String> {
                 "played_at": date,
                 "rule": rule,
                 "player": {"id": 0, "name": ""},
+                "place": Value::Null,
                 "summary": Value::Null,
                 "partial": false,
                 "kyokus": kyokus.len(),
