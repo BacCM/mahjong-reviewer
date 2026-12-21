@@ -8,6 +8,7 @@
 #include "report.hpp"
 
 struct LibraryEntry {
+    std::string cache_key;
     std::string date;
     std::string player;
     std::string rule_raw;
@@ -67,6 +68,7 @@ private:
     void show_stats();
     void show_library();
     void open_library_row(GtkTreeIter *it);
+    void open_stats_row(GtkTreeIter *it);
 
     void choose_log();
     void choose_report();
@@ -137,6 +139,9 @@ private:
     static void on_open_stats(GtkButton *, gpointer);
     static void on_open_library(GtkButton *, gpointer);
     static void on_stats_refresh(GtkButton *, gpointer);
+    static void on_stats_row_activated(GtkTreeView *, GtkTreePath *,
+                                       GtkTreeViewColumn *, gpointer);
+    static void on_stats_open(GtkButton *, gpointer);
     static void on_library_refresh(GtkButton *, gpointer);
     static void on_library_filter_changed(GtkWidget *, gpointer);
     static void on_library_row_activated(GtkTreeView *, GtkTreePath *,

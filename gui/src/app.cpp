@@ -838,10 +838,15 @@ void App::build_stats_page() {
 
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh = gtk_button_new_with_label("Обновить");
+    GtkWidget *open_btn = gtk_button_new_with_label("Открыть анализ");
     GtkWidget *to_library = gtk_button_new_with_label("База игр…");
+    gtk_widget_set_tooltip_text(
+        open_btn, "Открыть отчёт выбранной игры (или двойной клик по строке)");
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_stats_refresh), this);
+    g_signal_connect(open_btn, "clicked", G_CALLBACK(on_stats_open), this);
     g_signal_connect(to_library, "clicked", G_CALLBACK(on_open_library), this);
     gtk_box_pack_start(GTK_BOX(toolbar), refresh, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), open_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), to_library, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(stats_page_), toolbar, FALSE, FALSE, 0);
 
@@ -855,12 +860,14 @@ void App::build_stats_page() {
     g_signal_connect(stats_chart_, "draw", G_CALLBACK(on_stats_draw), this);
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_chart_, FALSE, FALSE, 0);
 
-    stats_store_ = gtk_list_store_new(7, G_TYPE_STRING, G_TYPE_STRING,
+    stats_store_ = gtk_list_store_new(8, G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
-                                      G_TYPE_STRING);
+                                      G_TYPE_STRING, G_TYPE_STRING);
     stats_view_ = gtk_tree_view_new_with_model(GTK_TREE_MODEL(stats_store_));
     gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(stats_view_), 6);
+    g_signal_connect(stats_view_, "row-activated",
+                     G_CALLBACK(on_stats_row_activated), this);
     const char *titles[] = {"Дата", "Правило", "Рейтинг", "Match%", "Ошибки",
                             "EV loss"};
     for (int i = 0; i < 6; i++) {
@@ -1830,6 +1837,7 @@ void App::load_library() {
     library_entries_.clear();
     for (const auto &g : j["entries"]) {
         LibraryEntry e;
+        e.cache_key = g.value("cache_key", "");
         e.date = g.value("played_at", "");
         if (g.contains("player") && g["player"].is_object())
             e.player = g["player"].value("name", "");
@@ -1937,6 +1945,35 @@ void App::open_library_row(GtkTreeIter *it) {
     show_error("Не найден файл отчёта или лога для выбранной игры.");
 }
 
+void App::open_stats_row(GtkTreeIter *it) {
+    gchar *key = nullptr;
+    gtk_tree_model_get(GTK_TREE_MODEL(stats_store_), it, 7, &key, -1);
+    std::string cache_key = key ? key : "";
+    g_free(key);
+    if (cache_key.empty()) {
+        show_error("Не удалось определить игру для открытия отчёта.");
+        return;
+    }
+    auto find_report = [&]() -> std::string {
+        for (const auto &e : library_entries_) {
+            if (e.kind == "game" && e.cache_key == cache_key &&
+                !e.report.empty() && exists(e.report))
+                return e.report;
+        }
+        return "";
+    };
+    std::string report = find_report();
+    if (report.empty()) {
+        load_library();
+        report = find_report();
+    }
+    if (!report.empty()) {
+        open_report_file(report);
+        return;
+    }
+    show_error("Не найден файл отчёта для выбранной игры.");
+}
+
 void App::load_stats() {    std::string cli = default_mr_batch();
     if (!exists(cli)) {
         gtk_label_set_text(GTK_LABEL(stats_summary_),
@@ -1984,11 +2021,13 @@ void App::load_stats() {    std::string cli = default_mr_batch();
         std::string ev = std::to_string(sm.value("ev_loss_total", 0.0));
         std::string raw_rule = g.value("rule", "");
         std::string rule = localize_rule(raw_rule);
+        std::string tooltip = "Двойной клик — открыть анализ\n" + raw_rule;
         gtk_list_store_set(stats_store_, &it, 0,
                            g.value("played_at", "").c_str(), 1,
                            rule.c_str(), 2, rating.c_str(), 3,
                            match.c_str(), 4, errors.c_str(), 5, ev.c_str(), 6,
-                           raw_rule.c_str(), -1);
+                           tooltip.c_str(), 7,
+                           g.value("cache_key", "").c_str(), -1);
     }
     stats_bars_.clear();
     for (const auto &k : j["by_kyoku"]) {
@@ -3367,6 +3406,24 @@ void App::on_open_library(GtkButton *, gpointer user_data) {
 }
 void App::on_stats_refresh(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->load_stats();
+}
+void App::on_stats_row_activated(GtkTreeView *, GtkTreePath *path,
+                                 GtkTreeViewColumn *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkTreeIter it;
+    if (gtk_tree_model_get_iter(GTK_TREE_MODEL(self->stats_store_), &it, path))
+        self->open_stats_row(&it);
+}
+void App::on_stats_open(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkTreeSelection *sel =
+        gtk_tree_view_get_selection(GTK_TREE_VIEW(self->stats_view_));
+    GtkTreeModel *model = nullptr;
+    GtkTreeIter it;
+    if (gtk_tree_selection_get_selected(sel, &model, &it))
+        self->open_stats_row(&it);
+    else
+        self->show_error("Выберите игру в таблице.");
 }
 void App::on_library_refresh(GtkButton *, gpointer user_data) {
     static_cast<App *>(user_data)->load_library();
