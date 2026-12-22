@@ -3288,6 +3288,93 @@ void App::on_stop_amae_token(GtkButton *, gpointer user_data) {
                            "Ожидание токена остановлено.");
 }
 
+bool App::apply_amae_token(const std::string &raw, const std::string &origin) {
+    std::string token = trimmed(raw);
+    std::string low = token;
+    for (char &c : low) c = (char)std::tolower((unsigned char)c);
+    if (low.rfind("bearer ", 0) == 0) token = trimmed(token.substr(7));
+    if (token.size() < 16) {
+        if (token_dialog_status_)
+            gtk_label_set_text(
+                GTK_LABEL(token_dialog_status_),
+                "Некорректный токен: слишком короткий или пустой.");
+        return false;
+    }
+    std::string path = app_home() + "/amae-token.txt";
+    std::string content = token + "\n";
+    if (!g_file_set_contents(path.c_str(), content.c_str(),
+                             (gssize)content.size(), nullptr)) {
+        if (token_dialog_status_)
+            gtk_label_set_text(
+                GTK_LABEL(token_dialog_status_),
+                "Не удалось сохранить токен в ~/mahjong-reviewer/amae-token.txt.");
+        return false;
+    }
+#ifndef G_OS_WIN32
+    g_chmod(path.c_str(), 0600);
+#endif
+    if (token_dialog_token_entry_)
+        gtk_entry_set_text(GTK_ENTRY(token_dialog_token_entry_), token.c_str());
+    if (token_dialog_status_)
+        gtk_label_set_text(
+            GTK_LABEL(token_dialog_status_),
+            ("Токен получен (" + origin +
+             ") и сохранён в ~/mahjong-reviewer/amae-token.txt.")
+                .c_str());
+    return true;
+}
+
+void App::on_token_from_file(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkWidget *fc = gtk_file_chooser_dialog_new(
+        "Файл токена amae-koromo", GTK_WINDOW(self->window_),
+        GTK_FILE_CHOOSER_ACTION_OPEN, "Отмена", GTK_RESPONSE_CANCEL, "Открыть",
+        GTK_RESPONSE_ACCEPT, nullptr);
+    GtkFileFilter *ff = gtk_file_filter_new();
+    gtk_file_filter_set_name(ff, "Текстовые файлы");
+    gtk_file_filter_add_pattern(ff, "*.txt");
+    gtk_file_filter_add_pattern(ff, "*.token");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(fc), ff);
+    GtkFileFilter *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(all, "Все файлы");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(fc), all);
+    if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
+        gchar *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(fc));
+        if (fn) {
+            gchar *contents = nullptr;
+            gsize len = 0;
+            if (g_file_get_contents(fn, &contents, &len, nullptr)) {
+                std::string text(contents, len);
+                g_free(contents);
+                if (self->apply_amae_token(text, "файл"))
+                    self->stop_token_listener();
+            } else if (self->token_dialog_status_) {
+                gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
+                                   "Не удалось прочитать выбранный файл.");
+            }
+            g_free(fn);
+        }
+    }
+    gtk_widget_destroy(fc);
+}
+
+void App::on_token_from_clipboard(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gchar *text = gtk_clipboard_wait_for_text(cb);
+    if (!text) {
+        if (self->token_dialog_status_)
+            gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
+                               "Буфер обмена пуст или недоступен.");
+        return;
+    }
+    std::string raw = text;
+    g_free(text);
+    if (self->apply_amae_token(raw, "буфер обмена"))
+        self->stop_token_listener();
+}
+
 void App::request_amae_token() {
     std::string id = token_dialog_amae_entry_
                          ? trimmed(gtk_entry_get_text(
@@ -3447,26 +3534,12 @@ void App::on_token_accept(GObject *source, GAsyncResult *res,
                 c = (char)std::tolower((unsigned char)c);
             if (low.rfind("bearer ", 0) == 0)
                 token = trimmed(token.substr(7));
-            if (token.size() >= 16) {
-                std::string path = app_home() + "/amae-token.txt";
-                std::string content = token + "\n";
-                if (g_file_set_contents(path.c_str(), content.c_str(),
-                                        (gssize)content.size(), nullptr)) {
-#ifndef G_OS_WIN32
-                    g_chmod(path.c_str(), 0600);
-#endif
-                    token_ok = true;
-                    if (self->token_dialog_token_entry_)
-                        gtk_entry_set_text(
-                            GTK_ENTRY(self->token_dialog_token_entry_),
-                            token.c_str());
-                    if (self->token_dialog_status_)
-                        gtk_label_set_text(
-                            GTK_LABEL(self->token_dialog_status_),
-                            "Токен получен и сохранён в "
-                            "~/mahjong-reviewer/amae-token.txt.");
-                }
-            }
+            if (token.size() >= 16)
+                token_ok = self->apply_amae_token(token, "userscript");
+            else if (self->token_dialog_status_)
+                gtk_label_set_text(
+                    GTK_LABEL(self->token_dialog_status_),
+                    "Userscript прислал некорректный токен.");
         }
     }
     if (token_ok)
@@ -3548,12 +3621,28 @@ void App::open_majsoul_dialog() {
     gtk_box_pack_start(GTK_BOX(tok_btns), get_tok, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tok_btns), stop_tok, FALSE, FALSE, 0);
     gtk_grid_attach(GTK_GRID(amae_grid), tok_btns, 2, 2, 1, 1);
+    GtkWidget *tok_sources = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *tok_from_file = gtk_button_new_with_label("Токен из файла…");
+    gtk_widget_set_tooltip_text(
+        tok_from_file, "Выбрать amae-token.txt, сохранённый из userscript");
+    g_signal_connect(tok_from_file, "clicked", G_CALLBACK(on_token_from_file),
+                     this);
+    GtkWidget *tok_from_clip =
+        gtk_button_new_with_label("Вставить токен из буфера");
+    gtk_widget_set_tooltip_text(
+        tok_from_clip, "Вставить скопированный Authorization: Bearer … или токен");
+    g_signal_connect(tok_from_clip, "clicked",
+                     G_CALLBACK(on_token_from_clipboard), this);
+    gtk_box_pack_start(GTK_BOX(tok_sources), tok_from_file, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tok_sources), tok_from_clip, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(amae_grid), tok_sources, 1, 3, 2, 1);
     GtkWidget *tok_status = gtk_label_new(
-        "Токен нужен для amae-koromo; при 429 используется links.txt.");
+        "Токен нужен для amae-koromo; при 429 используется links.txt. "
+        "Можно получить автоматически, из файла или из буфера обмена.");
     gtk_label_set_xalign(GTK_LABEL(tok_status), 0.0);
     gtk_label_set_line_wrap(GTK_LABEL(tok_status), TRUE);
     gtk_style_context_add_class(gtk_widget_get_style_context(tok_status), "dim");
-    gtk_grid_attach(GTK_GRID(amae_grid), tok_status, 0, 3, 3, 1);
+    gtk_grid_attach(GTK_GRID(amae_grid), tok_status, 0, 4, 3, 1);
     token_dialog_amae_entry_ = amae_entry;
     token_dialog_token_entry_ = tok_entry;
     token_dialog_status_ = tok_status;

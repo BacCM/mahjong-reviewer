@@ -103,6 +103,7 @@ private:
     bool start_token_listener();
     void stop_token_listener();
     void request_amae_token();
+    bool apply_amae_token(const std::string &raw, const std::string &origin);
     void start_majsoul_fetch(const std::vector<std::string> &links,
                              const std::string &amae_player, int depth,
                              const std::string &amae_token);
@@ -152,6 +153,8 @@ private:
     static void on_batch_majsoul(GtkButton *, gpointer);
     static void on_get_amae_token(GtkButton *, gpointer);
     static void on_stop_amae_token(GtkButton *, gpointer);
+    static void on_token_from_file(GtkButton *, gpointer);
+    static void on_token_from_clipboard(GtkButton *, gpointer);
     static void on_token_accept(GObject *, GAsyncResult *, gpointer);
     static gboolean on_token_timeout(gpointer);
     static gboolean on_token_tick(gpointer);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mahjong Reviewer — список игр из amae-koromo
 // @namespace    https://github.com/BacCM/mahjong-reviewer
-// @version      1.1.0
+// @version      1.2.0
 // @description  Собирает UUID игр со страницы игрока amae-koromo (雀魂牌谱屋), сохраняет список и передаёт токен в Mahjong Reviewer.
 // @match        https://amae-koromo.sapk.ch/*
 // @match        https://saki.sapk.ch/*
@@ -270,6 +270,55 @@
 
   let panel = null;
   let countEl = null;
+  let copyTokenBtn = null;
+  let saveTokenBtn = null;
+
+  function downloadTextFile(name, text) {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function fallbackCopy(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    } catch (e) {}
+  }
+
+  function copyTokenToClipboard() {
+    if (!lastToken) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard
+          .writeText(lastToken)
+          .then(() => {
+            if (copyTokenBtn) {
+              copyTokenBtn.textContent = 'Скопирован';
+              setTimeout(() => {
+                if (copyTokenBtn) copyTokenBtn.textContent = 'Копировать токен';
+              }, 1500);
+            }
+          })
+          .catch(() => fallbackCopy(lastToken));
+      } else {
+        fallbackCopy(lastToken);
+      }
+    } catch (e) {
+      fallbackCopy(lastToken);
+    }
+  }
 
   function ensurePanel() {
     if (panel) return;
@@ -280,9 +329,29 @@
       'position:fixed;right:12px;bottom:12px;z-index:2147483647;' +
       'background:rgba(20,24,34,.92);color:#e8edf7;border:1px solid #4a5875;' +
       'border-radius:8px;padding:8px 10px;font:12px/1.4 sans-serif;' +
-      'box-shadow:0 2px 10px rgba(0,0,0,.4);display:flex;gap:8px;align-items:center;';
+      'box-shadow:0 2px 10px rgba(0,0,0,.4);display:flex;gap:8px;align-items:center;flex-wrap:wrap;max-width:calc(100vw - 48px);';
     countEl = document.createElement('span');
+    countEl.title =
+      'Токен отправляется в приложение, когда открыт диалог «Mahjong Soul…» → «Получить токен…». Если не отправляется — сохраните файл и выберите его в диалоге.';
     panel.appendChild(countEl);
+
+    copyTokenBtn = document.createElement('button');
+    copyTokenBtn.textContent = 'Копировать токен';
+    copyTokenBtn.style.cssText =
+      'background:#3a4357;color:#dbe4f5;border:0;border-radius:5px;padding:4px 8px;cursor:pointer;';
+    copyTokenBtn.onclick = copyTokenToClipboard;
+    copyTokenBtn.style.display = 'none';
+    panel.appendChild(copyTokenBtn);
+
+    saveTokenBtn = document.createElement('button');
+    saveTokenBtn.textContent = 'Скачать токен';
+    saveTokenBtn.style.cssText =
+      'background:#3a4357;color:#dbe4f5;border:0;border-radius:5px;padding:4px 8px;cursor:pointer;';
+    saveTokenBtn.onclick = () => {
+      if (lastToken) downloadTextFile('amae-token.txt', lastToken + '\n');
+    };
+    saveTokenBtn.style.display = 'none';
+    panel.appendChild(saveTokenBtn);
 
     const btn = document.createElement('button');
     btn.textContent = 'Скачать список';
@@ -327,6 +396,10 @@
       }
       countEl.textContent = text;
     }
+    if (copyTokenBtn)
+      copyTokenBtn.style.display = lastToken ? '' : 'none';
+    if (saveTokenBtn)
+      saveTokenBtn.style.display = lastToken ? '' : 'none';
   }
 
   if (document.readyState === 'loading') {
