@@ -532,6 +532,34 @@ void ReportView::build_shell() {
     gtk_widget_set_margin_start(kyoku_header_, 12);
     gtk_box_pack_start(GTK_BOX(right), kyoku_header_, FALSE, FALSE, 0);
 
+    board_area_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(board_area_),
+                                "board-area");
+    GtkWidget *board_nav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(board_nav, 12);
+    gtk_widget_set_margin_end(board_nav, 12);
+    gtk_widget_set_margin_top(board_nav, 4);
+    gtk_widget_set_margin_bottom(board_nav, 4);
+    board_info_ = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(board_info_), 0.0);
+    gtk_widget_set_hexpand(board_info_, TRUE);
+    gtk_box_pack_start(GTK_BOX(board_nav), board_info_, TRUE, TRUE, 0);
+    board_prev_ = gtk_button_new_with_label("◀ Ход");
+    board_next_ = gtk_button_new_with_label("Ход ▶");
+    gtk_widget_set_tooltip_text(board_prev_, "Предыдущий ход на столе");
+    gtk_widget_set_tooltip_text(board_next_, "Следующий ход на столе");
+    g_signal_connect(board_prev_, "clicked", G_CALLBACK(on_board_prev), this);
+    g_signal_connect(board_next_, "clicked", G_CALLBACK(on_board_next), this);
+    gtk_box_pack_start(GTK_BOX(board_nav), board_prev_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(board_nav), board_next_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(board_area_), board_nav, FALSE, FALSE, 0);
+    board_content_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(board_content_, 12);
+    gtk_widget_set_margin_end(board_content_, 12);
+    gtk_widget_set_margin_bottom(board_content_, 6);
+    gtk_box_pack_start(GTK_BOX(board_area_), board_content_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(right), board_area_, FALSE, FALSE, 0);
+
     entries_scroll_ = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_box_pack_start(GTK_BOX(right), entries_scroll_, TRUE, TRUE, 0);
     entries_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -639,15 +667,18 @@ void ReportView::on_kyoku_selected(GtkListBox *box, GtkListBoxRow *row,
     self->show_kyoku(idx);
 }
 
-void ReportView::show_kyoku(int index, int scroll_ordinal) {
+void ReportView::show_kyoku(int index, int select_ordinal) {
     GList *children = gtk_container_get_children(GTK_CONTAINER(entries_box_));
     for (GList *it = children; it; it = it->next)
         gtk_widget_destroy(GTK_WIDGET(it->data));
     g_list_free(children);
     entry_widgets_.clear();
+    visible_entries_.clear();
+    selected_ordinal_ = -1;
 
     if (index < 0 || index >= (int)report_.kyokus.size()) {
         gtk_label_set_markup(GTK_LABEL(kyoku_header_), "");
+        update_board();
         return;
     }
     current_ = index;
@@ -671,8 +702,17 @@ void ReportView::show_kyoku(int index, int scroll_ordinal) {
     for (const auto &e : k.entries) {
         if (errors_only_ && e.acceptance != "disagree") continue;
         GtkWidget *card = build_entry_card(e);
+        int ordinal = shown;
+        GtkWidget *wrap = gtk_event_box_new();
+        gtk_event_box_set_visible_window(GTK_EVENT_BOX(wrap), FALSE);
+        gtk_container_add(GTK_CONTAINER(wrap), card);
+        g_object_set_data(G_OBJECT(wrap), "ordinal",
+                          GINT_TO_POINTER(ordinal));
+        g_signal_connect(wrap, "button-press-event", G_CALLBACK(on_card_press),
+                         this);
         entry_widgets_.push_back(card);
-        gtk_box_pack_start(GTK_BOX(entries_box_), card, FALSE, FALSE, 0);
+        visible_entries_.push_back(&e);
+        gtk_box_pack_start(GTK_BOX(entries_box_), wrap, FALSE, FALSE, 0);
         shown++;
     }
     if (shown == 0) {
@@ -683,7 +723,14 @@ void ReportView::show_kyoku(int index, int scroll_ordinal) {
         gtk_box_pack_start(GTK_BOX(entries_box_), l, FALSE, FALSE, 0);
     }
     gtk_widget_show_all(entries_box_);
-    if (scroll_ordinal >= 0) scroll_to_card(scroll_ordinal);
+    if (shown > 0) {
+        int target = select_ordinal >= 0 ? select_ordinal : 0;
+        if (target >= shown) target = shown - 1;
+        selected_ordinal_ = target;
+    }
+    refresh_card_selection();
+    update_board();
+    if (select_ordinal >= 0) scroll_to_card(select_ordinal);
 }
 
 void ReportView::set_errors_only(bool errors_only) {
@@ -805,7 +852,49 @@ void ReportView::on_prev_error(GtkButton *, gpointer user_data) {
 void ReportView::on_toggle_table(GtkToggleButton *b, gpointer user_data) {
     ReportView *self = static_cast<ReportView *>(user_data);
     self->show_table_ = gtk_toggle_button_get_active(b);
-    if (self->current_ >= 0) self->show_kyoku(self->current_);
+    self->update_board();
+}
+
+void ReportView::on_board_prev(GtkButton *, gpointer user_data) {
+    ReportView *self = static_cast<ReportView *>(user_data);
+    if (self->selected_ordinal_ > 0)
+        self->select_entry(self->selected_ordinal_ - 1, true);
+}
+
+void ReportView::on_board_next(GtkButton *, gpointer user_data) {
+    ReportView *self = static_cast<ReportView *>(user_data);
+    if (self->selected_ordinal_ + 1 < (int)self->visible_entries_.size())
+        self->select_entry(self->selected_ordinal_ + 1, true);
+}
+
+gboolean ReportView::on_card_press(GtkWidget *widget, GdkEventButton *event,
+                                   gpointer user_data) {
+    if (!event || event->type != GDK_BUTTON_PRESS || event->button != 1)
+        return FALSE;
+    ReportView *self = static_cast<ReportView *>(user_data);
+    int ordinal =
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "ordinal"));
+    self->select_entry(ordinal, false);
+    return FALSE;
+}
+
+void ReportView::select_entry(int ordinal, bool scroll) {
+    if (ordinal < 0 || ordinal >= (int)visible_entries_.size()) return;
+    selected_ordinal_ = ordinal;
+    refresh_card_selection();
+    update_board();
+    if (scroll) scroll_to_card(ordinal);
+}
+
+void ReportView::refresh_card_selection() {
+    for (size_t i = 0; i < entry_widgets_.size(); i++) {
+        GtkStyleContext *sc =
+            gtk_widget_get_style_context(entry_widgets_[i]);
+        if ((int)i == selected_ordinal_)
+            gtk_style_context_add_class(sc, "card-selected");
+        else
+            gtk_style_context_remove_class(sc, "card-selected");
+    }
 }
 
 void ReportView::on_next_error(GtkButton *, gpointer user_data) {
@@ -833,75 +922,178 @@ GtkWidget *small_meld_widget(const Fuuro &f) {
 
 } // namespace
 
-GtkWidget *ReportView::build_table_widget(const Entry &e) const {
+GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
+                                        const char *role, int per_row) const {
     const TableState &t = e.table;
-    if (!show_table_ || !t.valid) return nullptr;
+    const TablePlayer &p = t.players[actor];
+    bool is_self = actor == t.player_id;
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    GtkStyleContext *sc = gtk_widget_get_style_context(box);
+    gtk_style_context_add_class(sc, "board-seat");
+    if (is_self) gtk_style_context_add_class(sc, "board-self");
+    if (actor == e.last_actor) gtk_style_context_add_class(sc, "board-event");
 
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    gtk_style_context_add_class(gtk_widget_get_style_context(box), "table-state");
-
-    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    std::ostringstream hs;
-    hs << "<b>Стол</b> · " << kyoku_label(t.kyoku) << " · хонба " << t.honba;
-    if (t.kyotaku > 0) hs << " · киотаку " << t.kyotaku;
-    if (t.oya >= 0 && t.oya < 4 && !t.players[t.oya].name.empty())
-        hs << " · дилер: " << esc_markup(t.players[t.oya].name);
-    GtkWidget *hl = gtk_label_new(nullptr);
-    gtk_label_set_markup(GTK_LABEL(hl), hs.str().c_str());
-    gtk_label_set_xalign(GTK_LABEL(hl), 0.0);
-    gtk_box_pack_start(GTK_BOX(head), hl, FALSE, FALSE, 0);
-    if (!t.dora.empty()) {
-        gtk_box_pack_start(GTK_BOX(head), dim_label("Дора:"), FALSE, FALSE, 0);
-        for (const auto &d : t.dora)
-            gtk_box_pack_start(GTK_BOX(head), tile_image_small(d), FALSE, FALSE, 0);
-    }
-    gtk_box_pack_start(GTK_BOX(box), head, FALSE, FALSE, 0);
-
-    int pid = t.player_id;
-    const char *roles[4] = {"Вы", "Справа", "Напротив", "Слева"};
     static const char *winds[4] = {"E", "S", "W", "N"};
-    for (int off = 0; off < 4; off++) {
-        int actor = (pid + off) % 4;
-        const TablePlayer &p = t.players[actor];
-        GtkWidget *pbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
-        GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    int wind = ((actor - t.oya) % 4 + 4) % 4;
+    std::ostringstream ls;
+    ls << "<b>" << winds[wind] << " · " << role << " · "
+       << esc_markup(p.name.empty() ? "—" : p.name) << "</b> · "
+       << t.scores[actor];
+    if (actor == t.oya) ls << " · дилер";
+    if (p.riichi)
+        ls << " · <span foreground=\"#b23a2f\"><b>риичи</b></span>";
+    GtkWidget *nl = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(nl), ls.str().c_str());
+    gtk_box_pack_start(GTK_BOX(box), nl, FALSE, FALSE, 0);
 
-        int wind = ((actor - t.oya) % 4 + 4) % 4;
-        std::ostringstream ls;
-        ls << "<b>" << winds[wind] << " · " << roles[off] << " · "
-           << esc_markup(p.name.empty() ? "—" : p.name) << "</b> · "
-           << t.scores[actor];
-        if (actor == t.oya) ls << " · дилер";
-        if (p.riichi)
-            ls << " · <span foreground=\"#b23a2f\"><b>риичи</b></span>";
-        GtkWidget *nl = gtk_label_new(nullptr);
-        gtk_label_set_markup(GTK_LABEL(nl), ls.str().c_str());
-        gtk_box_pack_start(GTK_BOX(line), nl, FALSE, FALSE, 0);
-
-        if (!p.melds.empty()) {
-            gtk_box_pack_start(GTK_BOX(line), dim_label("  Сеты:"), FALSE,
+    if (!p.melds.empty()) {
+        GtkWidget *mrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_box_pack_start(GTK_BOX(mrow), dim_label("Сеты:"), FALSE, FALSE, 0);
+        for (const auto &m : p.melds)
+            gtk_box_pack_start(GTK_BOX(mrow), small_meld_widget(m), FALSE,
                                FALSE, 0);
-            for (const auto &m : p.melds)
-                gtk_box_pack_start(GTK_BOX(line), small_meld_widget(m), FALSE,
-                                   FALSE, 0);
-        }
-        gtk_box_pack_start(GTK_BOX(pbox), line, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), mrow, FALSE, FALSE, 0);
+    }
 
-        GtkWidget *drow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-        gtk_box_pack_start(GTK_BOX(drow), dim_label("Сбросы:"), FALSE, FALSE, 0);
-        if (p.discards.empty()) {
-            gtk_box_pack_start(GTK_BOX(drow), dim_label("—"), FALSE, FALSE, 0);
-        } else {
-            for (const auto &d : p.discards) {
-                GtkWidget *tile = tile_image_small(d.pai, d.riichi);
-                if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
-                gtk_box_pack_start(GTK_BOX(drow), tile, FALSE, FALSE, 0);
-            }
+    if (p.discards.empty()) {
+        gtk_box_pack_start(GTK_BOX(box), dim_label("Сбросы: —"), FALSE, FALSE, 0);
+        return box;
+    }
+    int n = (int)p.discards.size();
+    for (int start = 0; start < n; start += per_row) {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        for (int i = start; i < n && i < start + per_row; i++) {
+            const TableDiscard &d = p.discards[i];
+            bool hl_last = actor == e.last_actor && actor != t.player_id &&
+                           !e.at_opponent_kakan && i + 1 == n &&
+                           d.pai == e.tile;
+            GtkWidget *tile = tile_image_small(d.pai, d.riichi || hl_last);
+            if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
+            gtk_box_pack_start(GTK_BOX(row), tile, FALSE, FALSE, 0);
         }
-        gtk_box_pack_start(GTK_BOX(pbox), drow, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(box), pbox, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     }
     return box;
+}
+
+GtkWidget *ReportView::build_board_center(const Entry &e) const {
+    const TableState &t = e.table;
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_style_context_add_class(gtk_widget_get_style_context(box),
+                                "board-center");
+    gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+
+    std::ostringstream hs;
+    hs << "<b>" << kyoku_label(t.kyoku) << "</b> · хонба " << t.honba;
+    if (t.kyotaku > 0) hs << " · киотаку " << t.kyotaku;
+    GtkWidget *hl = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(hl), hs.str().c_str());
+    gtk_box_pack_start(GTK_BOX(box), hl, FALSE, FALSE, 0);
+
+    GtkWidget *left =
+        gtk_label_new(("Осталось плиток: " + std::to_string(e.tiles_left)).c_str());
+    gtk_style_context_add_class(gtk_widget_get_style_context(left), "dim");
+    gtk_box_pack_start(GTK_BOX(box), left, FALSE, FALSE, 0);
+
+    if (!t.dora.empty()) {
+        GtkWidget *drow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        gtk_box_pack_start(GTK_BOX(drow), dim_label("Дора:"), FALSE, FALSE, 0);
+        for (const auto &d : t.dora)
+            gtk_box_pack_start(GTK_BOX(drow), tile_image_small(d), FALSE, FALSE,
+                               0);
+        gtk_box_pack_start(GTK_BOX(box), drow, FALSE, FALSE, 0);
+    }
+
+    int actor = e.last_actor;
+    if (actor >= 0 && actor < 4) {
+        const char *roles[4] = {"Вы", "Справа", "Напротив", "Слева"};
+        int off = ((actor - t.player_id) % 4 + 4) % 4;
+        std::string name = t.players[actor].name;
+        std::string event;
+        if (actor == t.player_id) event = "Ваш ход · взята";
+        else if (e.at_opponent_kakan)
+            event = std::string("Какан · ") + roles[off] + " " + name;
+        else
+            event = std::string("Сброс · ") + roles[off] + " " + name;
+        GtkWidget *erow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        GtkWidget *el = gtk_label_new(nullptr);
+        gtk_label_set_markup(
+            GTK_LABEL(el),
+            ("<b>" + esc_markup(event) + "</b>").c_str());
+        gtk_box_pack_start(GTK_BOX(erow), el, FALSE, FALSE, 0);
+        if (!e.tile.empty())
+            gtk_box_pack_start(GTK_BOX(erow), tile_image_small(e.tile, true),
+                               FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), erow, FALSE, FALSE, 0);
+    }
+    return box;
+}
+
+void ReportView::update_board() {
+    if (!board_area_ || !board_content_) return;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(board_content_));
+    for (GList *it = children; it; it = it->next)
+        gtk_widget_destroy(GTK_WIDGET(it->data));
+    g_list_free(children);
+
+    if (!show_table_ || selected_ordinal_ < 0 ||
+        selected_ordinal_ >= (int)visible_entries_.size()) {
+        gtk_widget_hide(board_area_);
+        return;
+    }
+    const Entry &e = *visible_entries_[selected_ordinal_];
+    if (!e.table.valid) {
+        gtk_widget_hide(board_area_);
+        return;
+    }
+    const TableState &t = e.table;
+    int pid = t.player_id;
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(grid),
+                                "board-grid");
+    gtk_widget_set_halign(grid, GTK_ALIGN_CENTER);
+
+    GtkWidget *top =
+        build_board_cell(e, (pid + 2) % 4, "Напротив", 14);
+    gtk_widget_set_halign(top, GTK_ALIGN_CENTER);
+    gtk_grid_attach(GTK_GRID(grid), top, 0, 0, 3, 1);
+
+    GtkWidget *left =
+        build_board_cell(e, (pid + 3) % 4, "Слева", 9);
+    gtk_widget_set_halign(left, GTK_ALIGN_END);
+    gtk_widget_set_valign(left, GTK_ALIGN_CENTER);
+    gtk_grid_attach(GTK_GRID(grid), left, 0, 1, 1, 1);
+
+    GtkWidget *center = build_board_center(e);
+    gtk_grid_attach(GTK_GRID(grid), center, 1, 1, 1, 1);
+
+    GtkWidget *right =
+        build_board_cell(e, (pid + 1) % 4, "Справа", 9);
+    gtk_widget_set_halign(right, GTK_ALIGN_START);
+    gtk_widget_set_valign(right, GTK_ALIGN_CENTER);
+    gtk_grid_attach(GTK_GRID(grid), right, 2, 1, 1, 1);
+
+    GtkWidget *bottom = build_board_cell(e, pid, "Вы", 14);
+    gtk_widget_set_halign(bottom, GTK_ALIGN_CENTER);
+    gtk_grid_attach(GTK_GRID(grid), bottom, 0, 2, 3, 1);
+    gtk_box_pack_start(GTK_BOX(board_content_), grid, FALSE, FALSE, 0);
+
+    std::string info = "Ход " + std::to_string(selected_ordinal_ + 1) +
+                       " из " + std::to_string(visible_entries_.size()) +
+                       " · " + kyoku_label(t.kyoku) +
+                       " · хонба " + std::to_string(t.honba);
+    gtk_label_set_text(GTK_LABEL(board_info_), info.c_str());
+    if (board_prev_) {
+        gtk_widget_set_sensitive(board_prev_, selected_ordinal_ > 0);
+        gtk_widget_set_sensitive(
+            board_next_,
+            selected_ordinal_ + 1 < (int)visible_entries_.size());
+    }
+    gtk_widget_show_all(board_content_);
+    gtk_widget_show_all(board_area_);
 }
 
 GtkWidget *ReportView::build_candidate_row(const Candidate &c, double best,
@@ -957,9 +1149,6 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
     gtk_label_set_markup(GTK_LABEL(title_label), title.str().c_str());
     gtk_box_pack_start(GTK_BOX(header), title_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(card), header, FALSE, FALSE, 0);
-
-    GtkWidget *table = build_table_widget(e);
-    if (table) gtk_box_pack_start(GTK_BOX(card), table, FALSE, FALSE, 0);
 
     // Hand
     GtkWidget *hand = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);

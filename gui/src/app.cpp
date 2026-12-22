@@ -223,6 +223,15 @@ window { background-color: #f4f3ef; }
 .card:hover { border-color: #c6c0b2; }
 .table-state { background-color: #faf9f5; border: 1px solid #e1ded5; border-radius: 6px; padding: 5px 8px; }
 .table-state label { font-size: 12px; }
+.board-area { background-color: #f8f6f0; border-bottom: 1px solid #dddbd4; }
+.board-grid { background-color: #ffffff; border: 1px solid #dedbd2; border-radius: 10px; padding: 8px; }
+.board-grid label { font-size: 12px; }
+.board-seat { padding: 4px 6px; border-radius: 7px; }
+.board-self { background-color: #edf3ff; }
+.board-event { background-color: #fff3d2; }
+.board-center { background-color: #f4f3ef; border: 1px solid #ddd8cc; border-radius: 8px; padding: 6px 10px; }
+.card { transition: none; }
+.card-selected { border-color: #2f6fd0; border-width: 2px; background-color: #fffdf5; }
 .badge { border-radius: 10px; padding: 2px 10px; font-weight: bold; }
 .badge-agree { background-color: #1e8e3e; color: #ffffff; }
 .badge-tolerable { background-color: #f9ab00; color: #000000; }

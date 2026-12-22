@@ -106,9 +106,14 @@ public:
 private:
     void build_shell();
     void rebuild_kyoku_list();
-    void show_kyoku(int index, int scroll_ordinal = -1);
+    void show_kyoku(int index, int select_ordinal = -1);
     GtkWidget *build_entry_card(const Entry &e) const;
-    GtkWidget *build_table_widget(const Entry &e) const;
+    GtkWidget *build_board_cell(const Entry &e, int actor, const char *role,
+                                int per_row) const;
+    GtkWidget *build_board_center(const Entry &e) const;
+    void update_board();
+    void select_entry(int ordinal, bool scroll);
+    void refresh_card_selection();
     GtkWidget *build_candidate_row(const Candidate &c, double best,
                                    const Move &expected_move,
                                    const Move &actual_move) const;
@@ -120,6 +125,10 @@ private:
     static void on_filter_all(GtkButton *b, gpointer user_data);
     static void on_filter_errors(GtkButton *b, gpointer user_data);
     static void on_toggle_table(GtkToggleButton *b, gpointer user_data);
+    static void on_board_prev(GtkButton *b, gpointer user_data);
+    static void on_board_next(GtkButton *b, gpointer user_data);
+    static gboolean on_card_press(GtkWidget *widget, GdkEventButton *event,
+                                  gpointer user_data);
     static void on_prev_error(GtkButton *b, gpointer user_data);
     static void on_next_error(GtkButton *b, gpointer user_data);
 
@@ -129,6 +138,11 @@ private:
     GtkWidget *entries_box_ = nullptr;
     GtkWidget *entries_scroll_ = nullptr;
     GtkWidget *kyoku_header_ = nullptr;
+    GtkWidget *board_area_ = nullptr;
+    GtkWidget *board_content_ = nullptr;
+    GtkWidget *board_info_ = nullptr;
+    GtkWidget *board_prev_ = nullptr;
+    GtkWidget *board_next_ = nullptr;
     GtkWidget *filter_all_ = nullptr;
     GtkWidget *filter_errors_ = nullptr;
     GtkWidget *table_toggle_ = nullptr;
@@ -140,6 +154,8 @@ private:
     int error_cursor_ = -1;
     std::vector<std::pair<int, int>> error_list_;
     std::vector<GtkWidget *> entry_widgets_;
+    std::vector<const Entry *> visible_entries_;
+    int selected_ordinal_ = -1;
 };
 
 std::string kyoku_label(int index);
