@@ -151,8 +151,10 @@ private:
     static void on_batch_add_folder(GtkButton *, gpointer);
     static void on_batch_majsoul(GtkButton *, gpointer);
     static void on_get_amae_token(GtkButton *, gpointer);
+    static void on_stop_amae_token(GtkButton *, gpointer);
     static void on_token_accept(GObject *, GAsyncResult *, gpointer);
     static gboolean on_token_timeout(gpointer);
+    static gboolean on_token_tick(gpointer);
     static void on_majsoul_stdout(GObject *, GAsyncResult *, gpointer);
     static void on_majsoul_wait(GObject *, GAsyncResult *, gpointer);
     static gboolean on_majsoul_timer(gpointer);
@@ -257,9 +259,12 @@ private:
     GSocketListener *token_listener_ = nullptr;
     GCancellable *token_cancel_ = nullptr;
     guint token_timeout_ = 0;
+    guint token_wait_timer_ = 0;
+    gint64 token_wait_start_us_ = 0;
     GtkWidget *token_dialog_amae_entry_ = nullptr;
     GtkWidget *token_dialog_token_entry_ = nullptr;
     GtkWidget *token_dialog_status_ = nullptr;
+    GtkWidget *token_dialog_stop_ = nullptr;
     std::string proxy_;
     std::string browser_path_;
     std::string amae_player_;

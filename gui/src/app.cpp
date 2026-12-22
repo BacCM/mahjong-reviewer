@@ -3233,6 +3233,9 @@ bool App::start_token_listener() {
     g_socket_listener_accept_async(listener, token_cancel_, on_token_accept,
                                    this);
     token_timeout_ = g_timeout_add_seconds(300, on_token_timeout, this);
+    token_wait_start_us_ = g_get_monotonic_time();
+    token_wait_timer_ = g_timeout_add(500, on_token_tick, this);
+    if (token_dialog_stop_) gtk_widget_set_sensitive(token_dialog_stop_, TRUE);
     return true;
 }
 
@@ -3240,6 +3243,10 @@ void App::stop_token_listener() {
     if (token_timeout_) {
         g_source_remove(token_timeout_);
         token_timeout_ = 0;
+    }
+    if (token_wait_timer_) {
+        g_source_remove(token_wait_timer_);
+        token_wait_timer_ = 0;
     }
     if (token_cancel_) {
         g_cancellable_cancel(token_cancel_);
@@ -3251,6 +3258,34 @@ void App::stop_token_listener() {
         g_object_unref(token_listener_);
         token_listener_ = nullptr;
     }
+    if (token_dialog_stop_) gtk_widget_set_sensitive(token_dialog_stop_, FALSE);
+}
+
+gboolean App::on_token_tick(gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self->token_listener_) {
+        self->token_wait_timer_ = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (self->token_dialog_status_) {
+        long sec = (long)((g_get_monotonic_time() - self->token_wait_start_us_) /
+                          1000000);
+        std::string msg =
+            "Ожидание токена… " + std::to_string(sec) +
+            " с. В этом браузере должен быть установлен обновлённый userscript "
+            "amae-history.user.js. На странице amae-koromo нажмите «Я человек» "
+            "(Cap) и при необходимости обновите страницу (F5).";
+        gtk_label_set_text(GTK_LABEL(self->token_dialog_status_), msg.c_str());
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+void App::on_stop_amae_token(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    self->stop_token_listener();
+    if (self->token_dialog_status_)
+        gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
+                           "Ожидание токена остановлено.");
 }
 
 void App::request_amae_token() {
@@ -3326,7 +3361,7 @@ void App::on_token_accept(GObject *source, GAsyncResult *res,
         g_object_unref(conn);
         return;
     }
-    g_socket_set_timeout(sock, 3);
+    g_socket_set_timeout(sock, 2);
 
     auto send_reply = [&](const char *status, const std::string &body) {
         std::string resp = std::string("HTTP/1.1 ") + status +
@@ -3453,7 +3488,7 @@ void App::open_majsoul_dialog() {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "Скачать из Mahjong Soul", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
         "Отмена", GTK_RESPONSE_CANCEL, "Скачать", GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 660, 470);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 760, 500);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
@@ -3501,12 +3536,18 @@ void App::open_majsoul_dialog() {
         "необязательно; иначе берётся из amae-token.txt");
     gtk_widget_set_hexpand(tok_entry, TRUE);
     gtk_grid_attach(GTK_GRID(amae_grid), tok_entry, 1, 2, 1, 1);
+    GtkWidget *tok_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     GtkWidget *get_tok = gtk_button_new_with_label("Получить токен…");
     gtk_widget_set_tooltip_text(
         get_tok, "Открыть amae-koromo в браузере и принять токен автоматически "
-                 "(нужен userscript amae-history.user.js)");
+                 "(нужен userscript amae-history.user.js в этом браузере)");
     g_signal_connect(get_tok, "clicked", G_CALLBACK(on_get_amae_token), this);
-    gtk_grid_attach(GTK_GRID(amae_grid), get_tok, 2, 2, 1, 1);
+    GtkWidget *stop_tok = gtk_button_new_with_label("Остановить");
+    gtk_widget_set_sensitive(stop_tok, FALSE);
+    g_signal_connect(stop_tok, "clicked", G_CALLBACK(on_stop_amae_token), this);
+    gtk_box_pack_start(GTK_BOX(tok_btns), get_tok, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tok_btns), stop_tok, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(amae_grid), tok_btns, 2, 2, 1, 1);
     GtkWidget *tok_status = gtk_label_new(
         "Токен нужен для amae-koromo; при 429 используется links.txt.");
     gtk_label_set_xalign(GTK_LABEL(tok_status), 0.0);
@@ -3516,6 +3557,7 @@ void App::open_majsoul_dialog() {
     token_dialog_amae_entry_ = amae_entry;
     token_dialog_token_entry_ = tok_entry;
     token_dialog_status_ = tok_status;
+    token_dialog_stop_ = stop_tok;
     gtk_box_pack_start(GTK_BOX(box), amae_grid, FALSE, FALSE, 0);
     GtkWidget *file_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *from_file = gtk_button_new_with_label("Из файла…");
@@ -3597,6 +3639,7 @@ void App::open_majsoul_dialog() {
             token_dialog_amae_entry_ = nullptr;
             token_dialog_token_entry_ = nullptr;
             token_dialog_status_ = nullptr;
+            token_dialog_stop_ = nullptr;
             gtk_widget_destroy(dialog);
             show_error(
                 "Укажите ссылку/UUID, файл или ID игрока amae-koromo "
@@ -3617,6 +3660,7 @@ void App::open_majsoul_dialog() {
         token_dialog_amae_entry_ = nullptr;
         token_dialog_token_entry_ = nullptr;
         token_dialog_status_ = nullptr;
+        token_dialog_stop_ = nullptr;
         gtk_widget_destroy(dialog);
         start_majsoul_fetch(links, amae_id, depth, amae_token);
         return;
@@ -3625,6 +3669,7 @@ void App::open_majsoul_dialog() {
     token_dialog_amae_entry_ = nullptr;
     token_dialog_token_entry_ = nullptr;
     token_dialog_status_ = nullptr;
+    token_dialog_stop_ = nullptr;
     gtk_widget_destroy(dialog);
 }
 

@@ -1,21 +1,28 @@
 // ==UserScript==
 // @name         Mahjong Reviewer — список игр из amae-koromo
 // @namespace    https://github.com/BacCM/mahjong-reviewer
-// @version      1.0.0
-// @description  Собирает UUID игр со страницы игрока amae-koromo (雀魂牌谱屋) и сохраняет список для mr-fetch.
+// @version      1.1.0
+// @description  Собирает UUID игр со страницы игрока amae-koromo (雀魂牌谱屋), сохраняет список и передаёт токен в Mahjong Reviewer.
 // @match        https://amae-koromo.sapk.ch/*
 // @match        https://saki.sapk.ch/*
 // @match        https://ikeda.sapk.ch/*
 // @match        https://momoko.sapk.ch/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // ==/UserScript==
 
 (function () {
   'use strict';
-  if (window.__mrAmaeUserscriptInstalled) return;
-  window.__mrAmaeUserscriptInstalled = true;
+  const pageWin =
+    typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window;
+  if (pageWin.__mrAmaeUserscriptInstalled) return;
+  pageWin.__mrAmaeUserscriptInstalled = true;
+  try {
+    window.__mrAmaeUserscriptInstalled = true;
+  } catch (e) {}
 
   const STORAGE_KEY = 'mr_amae_uuids_v1';
   const UUID_RE = /^[0-9]{6}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -23,6 +30,7 @@
 
   let lastToken = '';
   let tokenSent = false;
+  let tokenError = '';
 
   function normalizeBearer(value) {
     if (typeof value !== 'string') return '';
@@ -35,32 +43,70 @@
 
   function sendTokenToApp(token) {
     if (!token) return;
+    const expected = token;
     const onOk = (status) => {
+      if (token !== expected) return;
       if (status === 200) {
         tokenSent = true;
-        updatePanel();
+        tokenError = '';
+      } else {
+        tokenSent = false;
+        tokenError = 'HTTP ' + status;
       }
+      updatePanel();
     };
+    const onErr = () => {
+      if (token !== expected) return;
+      tokenSent = false;
+      tokenError = 'приложение не слушает';
+      updatePanel();
+    };
+    const payload = JSON.stringify({ token });
+    const headers = { 'Content-Type': 'application/json' };
     try {
       if (typeof GM_xmlhttpRequest === 'function') {
         GM_xmlhttpRequest({
           method: 'POST',
           url: TOKEN_URL,
-          headers: { 'Content-Type': 'application/json' },
-          data: JSON.stringify({ token }),
+          headers,
+          data: payload,
           onload: (r) => onOk(r && r.status),
-          onerror: () => {},
+          onerror: onErr,
         });
-      } else if (typeof fetch === 'function') {
+        return;
+      }
+      if (
+        typeof GM !== 'undefined' &&
+        GM &&
+        typeof GM.xmlHttpRequest === 'function'
+      ) {
+        const maybe = GM.xmlHttpRequest({
+          method: 'POST',
+          url: TOKEN_URL,
+          headers,
+          data: payload,
+          onload: (r) => onOk(r && r.status),
+          onerror: onErr,
+        });
+        if (maybe && typeof maybe.then === 'function') {
+          maybe
+            .then((r) => onOk(r && r.status))
+            .catch(() => onErr());
+        }
+        return;
+      }
+      if (typeof fetch === 'function') {
         fetch(TOKEN_URL, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token }),
+          headers,
+          body: payload,
         })
           .then((r) => onOk(r.status))
-          .catch(() => {});
+          .catch(() => onErr());
       }
-    } catch (e) {}
+    } catch (e) {
+      onErr();
+    }
   }
 
   function captureAuth(value) {
@@ -68,6 +114,7 @@
     if (!token || token === lastToken) return;
     lastToken = token;
     tokenSent = false;
+    tokenError = '';
     updatePanel();
     sendTokenToApp(token);
   }
@@ -145,9 +192,9 @@
     }
   }
 
-  const originalFetch = window.fetch;
+  const originalFetch = pageWin.fetch;
   if (typeof originalFetch === 'function') {
-    window.fetch = function (input, init) {
+    pageWin.fetch = function (input, init) {
       inspectRequest(input, init);
       const url =
         typeof input === 'string'
@@ -155,7 +202,7 @@
           : input && input.url
           ? input.url
           : String(input || '');
-      const promise = originalFetch.apply(this, arguments);
+      const promise = originalFetch.apply(pageWin, arguments);
       if (url.indexOf('player_records') !== -1 || url.indexOf('games_by_id') !== -1) {
         try {
           promise
@@ -190,10 +237,11 @@
   }
 
   // Capture Authorization from XHR as a fallback.
-  if (typeof XMLHttpRequest === 'function') {
-    const originalSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const PageXHR = pageWin.XMLHttpRequest;
+  if (typeof PageXHR === 'function' && PageXHR.prototype) {
+    const originalSetHeader = PageXHR.prototype.setRequestHeader;
     if (typeof originalSetHeader === 'function') {
-      XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      PageXHR.prototype.setRequestHeader = function (name, value) {
         try {
           if (String(name).toLowerCase() === 'authorization') captureAuth(value);
         } catch (e) {}
@@ -202,10 +250,11 @@
     }
   }
 
-  // Retry delivery while the app is listening on localhost.
+  // Keep sending the token while this page is open: the app may start
+  // listening after the page has already obtained a token.
   setInterval(() => {
-    if (lastToken && !tokenSent) sendTokenToApp(lastToken);
-  }, 2000);
+    if (lastToken) sendTokenToApp(lastToken);
+  }, 2500);
 
   // Also pull UUIDs from fetched links/JSON in DOM occasionally (in case API
   // responses were cached before the script attached).
@@ -271,8 +320,11 @@
   function updatePanel() {
     if (countEl) {
       let text = 'amae-koromo: игр ' + uuids.length;
-      if (lastToken)
-        text += tokenSent ? ' · токен отправлен' : ' · токен найден';
+      if (lastToken) {
+        if (tokenSent) text += ' · токен отправлен';
+        else if (tokenError) text += ' · токен найден (' + tokenError + ')';
+        else text += ' · токен найден';
+      }
       countEl.textContent = text;
     }
   }
