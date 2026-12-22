@@ -1245,7 +1245,7 @@ void App::open_settings_dialog() {
     gtk_style_context_add_class(gtk_widget_get_style_context(plhint), "dim");
     gtk_grid_attach(GTK_GRID(grid), plhint, 2, 5, 1, 1);
 
-    GtkWidget *large = gtk_check_button_new_with_label("Крупные плитки");
+    GtkWidget *large = gtk_check_button_new_with_label("Крупные тайлы");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large), large_tiles_);
     gtk_grid_attach(GTK_GRID(grid), large, 1, 6, 2, 1);
 

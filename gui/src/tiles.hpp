@@ -16,3 +16,6 @@ GtkWidget *tile_image(const std::string &code, bool highlight = false);
 
 // Compact tile (20x28) for discards and melds in the table overview.
 GtkWidget *tile_image_small(const std::string &code, bool highlight = false);
+
+// Medium tile (32x45) for report hands and candidate rows.
+GtkWidget *tile_image_medium(const std::string &code, bool highlight = false);

@@ -108,8 +108,7 @@ private:
     void rebuild_kyoku_list();
     void show_kyoku(int index, int select_ordinal = -1);
     GtkWidget *build_entry_card(const Entry &e) const;
-    GtkWidget *build_board_cell(const Entry &e, int actor, const char *role,
-                                int per_row) const;
+    GtkWidget *build_board_cell(const Entry &e, int actor, int per_row) const;
     GtkWidget *build_board_center(const Entry &e) const;
     void update_board();
     void select_entry(int ordinal, bool scroll);

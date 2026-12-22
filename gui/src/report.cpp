@@ -141,7 +141,8 @@ GtkWidget *moves_widget(const std::vector<Move> &moves) {
     }
     for (const auto &m : moves) {
         if (!m.pai.empty()) {
-            gtk_box_pack_start(GTK_BOX(box), tile_image(m.pai), FALSE, FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(box), tile_image_medium(m.pai), FALSE,
+                               FALSE, 0);
         }
         std::string label = move_label(m);
         if (m.pai.empty()) {
@@ -157,10 +158,11 @@ GtkWidget *moves_widget(const std::vector<Move> &moves) {
 }
 
 GtkWidget *candidate_action_widget(const Move &m) {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    gtk_widget_set_size_request(box, 150, -1);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    gtk_widget_set_size_request(box, 105, -1);
     if (!m.pai.empty()) {
-        gtk_box_pack_start(GTK_BOX(box), tile_image(m.pai), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), tile_image_medium(m.pai), FALSE, FALSE,
+                           0);
         if (m.type != "dahai") {
             GtkWidget *l = gtk_label_new(move_label(m).c_str());
             gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim");
@@ -920,10 +922,29 @@ GtkWidget *small_meld_widget(const Fuuro &f) {
     return box;
 }
 
+std::string dora_from_indicator(const std::string &code) {
+    if (code.size() >= 2) {
+        char n = code[0], suit = code[1];
+        if (n >= '1' && n <= '9' &&
+            (suit == 'm' || suit == 'p' || suit == 's')) {
+            char next = n == '9' ? '1' : (char)(n + 1);
+            return std::string(1, next) + suit;
+        }
+    }
+    if (code == "E") return "S";
+    if (code == "S") return "W";
+    if (code == "W") return "N";
+    if (code == "N") return "E";
+    if (code == "P") return "F";
+    if (code == "F") return "C";
+    if (code == "C") return "P";
+    return "";
+}
+
 } // namespace
 
 GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
-                                        const char *role, int per_row) const {
+                                        int per_row) const {
     const TableState &t = e.table;
     const TablePlayer &p = t.players[actor];
     bool is_self = actor == t.player_id;
@@ -936,8 +957,9 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
     static const char *winds[4] = {"E", "S", "W", "N"};
     int wind = ((actor - t.oya) % 4 + 4) % 4;
     std::ostringstream ls;
-    ls << "<b>" << winds[wind] << " · " << role << " · "
-       << esc_markup(p.name.empty() ? "—" : p.name) << "</b> · "
+    ls << "<b>" << winds[wind];
+    if (is_self) ls << " · Вы";
+    ls << " · " << esc_markup(p.name.empty() ? "—" : p.name) << "</b> · "
        << t.scores[actor];
     if (actor == t.oya) ls << " · дилер";
     if (p.riichi)
@@ -992,14 +1014,19 @@ GtkWidget *ReportView::build_board_center(const Entry &e) const {
     gtk_box_pack_start(GTK_BOX(box), hl, FALSE, FALSE, 0);
 
     GtkWidget *left =
-        gtk_label_new(("Осталось плиток: " + std::to_string(e.tiles_left)).c_str());
+        gtk_label_new(("Осталось тайлов: " + std::to_string(e.tiles_left)).c_str());
     gtk_style_context_add_class(gtk_widget_get_style_context(left), "dim");
     gtk_box_pack_start(GTK_BOX(box), left, FALSE, FALSE, 0);
 
-    if (!t.dora.empty()) {
+    std::vector<std::string> doras;
+    for (const auto &ind : t.dora) {
+        std::string d = dora_from_indicator(ind);
+        if (!d.empty()) doras.push_back(d);
+    }
+    if (!doras.empty()) {
         GtkWidget *drow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
         gtk_box_pack_start(GTK_BOX(drow), dim_label("Дора:"), FALSE, FALSE, 0);
-        for (const auto &d : t.dora)
+        for (const auto &d : doras)
             gtk_box_pack_start(GTK_BOX(drow), tile_image_small(d), FALSE, FALSE,
                                0);
         gtk_box_pack_start(GTK_BOX(box), drow, FALSE, FALSE, 0);
@@ -1007,15 +1034,11 @@ GtkWidget *ReportView::build_board_center(const Entry &e) const {
 
     int actor = e.last_actor;
     if (actor >= 0 && actor < 4) {
-        const char *roles[4] = {"Вы", "Справа", "Напротив", "Слева"};
-        int off = ((actor - t.player_id) % 4 + 4) % 4;
         std::string name = t.players[actor].name;
         std::string event;
         if (actor == t.player_id) event = "Ваш ход · взята";
-        else if (e.at_opponent_kakan)
-            event = std::string("Какан · ") + roles[off] + " " + name;
-        else
-            event = std::string("Сброс · ") + roles[off] + " " + name;
+        else if (e.at_opponent_kakan) event = "Какан · " + name;
+        else event = "Сброс · " + name;
         GtkWidget *erow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         GtkWidget *el = gtk_label_new(nullptr);
         gtk_label_set_markup(
@@ -1056,13 +1079,11 @@ void ReportView::update_board() {
                                 "board-grid");
     gtk_widget_set_halign(grid, GTK_ALIGN_CENTER);
 
-    GtkWidget *top =
-        build_board_cell(e, (pid + 2) % 4, "Напротив", 14);
+    GtkWidget *top = build_board_cell(e, (pid + 2) % 4, 14);
     gtk_widget_set_halign(top, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), top, 0, 0, 3, 1);
 
-    GtkWidget *left =
-        build_board_cell(e, (pid + 3) % 4, "Слева", 9);
+    GtkWidget *left = build_board_cell(e, (pid + 3) % 4, 9);
     gtk_widget_set_halign(left, GTK_ALIGN_END);
     gtk_widget_set_valign(left, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), left, 0, 1, 1, 1);
@@ -1070,13 +1091,12 @@ void ReportView::update_board() {
     GtkWidget *center = build_board_center(e);
     gtk_grid_attach(GTK_GRID(grid), center, 1, 1, 1, 1);
 
-    GtkWidget *right =
-        build_board_cell(e, (pid + 1) % 4, "Справа", 9);
+    GtkWidget *right = build_board_cell(e, (pid + 1) % 4, 9);
     gtk_widget_set_halign(right, GTK_ALIGN_START);
     gtk_widget_set_valign(right, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), right, 2, 1, 1, 1);
 
-    GtkWidget *bottom = build_board_cell(e, pid, "Вы", 14);
+    GtkWidget *bottom = build_board_cell(e, pid, 14);
     gtk_widget_set_halign(bottom, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), bottom, 0, 2, 3, 1);
     gtk_box_pack_start(GTK_BOX(board_content_), grid, FALSE, FALSE, 0);
@@ -1120,11 +1140,11 @@ GtkWidget *ReportView::build_candidate_row(const Candidate &c, double best,
         c.has_review ? fmt("%.4f%%", c.houjuu_prob * 100.0) : "—";
     std::string ev = c.has_review ? fmt("%.2f", c.pt_exp_total) : "—";
     std::string delta = c.has_review ? fmt("%+.2f", c.pt_exp_total - best) : "—";
-    gtk_box_pack_start(GTK_BOX(row), fixed_label(danger, 90), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(row), fixed_label(ev, 90), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), fixed_label(danger, 75), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), fixed_label(ev, 70), FALSE, FALSE, 0);
     gtk_box_pack_start(
         GTK_BOX(row),
-        fixed_label(delta, 80,
+        fixed_label(delta, 55,
                     c.has_review && std::abs(c.pt_exp_total - best) < 1e-9),
         FALSE, FALSE, 0);
     return row;
@@ -1144,45 +1164,77 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
 
     std::ostringstream title;
     title << "<b>Ход " << e.junme << "</b>"
-          << " · осталось плиток: " << e.tiles_left;
+          << " · осталось тайлов: " << e.tiles_left;
     GtkWidget *title_label = gtk_label_new(nullptr);
     gtk_label_set_markup(GTK_LABEL(title_label), title.str().c_str());
     gtk_box_pack_start(GTK_BOX(header), title_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(card), header, FALSE, FALSE, 0);
 
-    // Hand
-    GtkWidget *hand = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
-    gtk_box_pack_start(GTK_BOX(hand), dim_label("Рука:"), FALSE, FALSE, 0);
+    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_hexpand(left, TRUE);
+
+    // Hand and fuuro
+    GtkWidget *hand_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget *hand_lbl = dim_label("Рука:");
+    gtk_widget_set_valign(hand_lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(hand_row), hand_lbl, FALSE, FALSE, 0);
+    GtkWidget *hand_tiles = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
     for (size_t i = 0; i < e.tehai.size(); i++) {
         bool hl = (i + 1 == e.tehai.size()) && !e.tile.empty() &&
                   e.tehai[i] == e.tile;
-        gtk_box_pack_start(GTK_BOX(hand), tile_image(e.tehai[i], hl), FALSE, FALSE,
-                           0);
+        gtk_box_pack_start(GTK_BOX(hand_tiles),
+                           tile_image_medium(e.tehai[i], hl), FALSE, FALSE, 0);
     }
+    gtk_box_pack_start(GTK_BOX(hand_row), hand_tiles, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(left), hand_row, FALSE, FALSE, 0);
+
     if (!e.fuuros.empty()) {
-        gtk_box_pack_start(GTK_BOX(hand), dim_label("  Фууро:"), FALSE, FALSE, 0);
+        GtkWidget *frow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        GtkWidget *flbl = dim_label("Фууро:");
+        gtk_widget_set_valign(flbl, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(frow), flbl, FALSE, FALSE, 0);
+        GtkWidget *fflow = gtk_flow_box_new();
+        gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(fflow),
+                                        GTK_SELECTION_NONE);
+        gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(fflow), FALSE);
+        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(fflow), 14);
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(fflow), 1);
+        gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(fflow), 2);
+        gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(fflow), 2);
+        gtk_widget_set_hexpand(fflow, TRUE);
         for (const auto &f : e.fuuros) {
             if (!f.pai.empty())
-                gtk_box_pack_start(GTK_BOX(hand), tile_image(f.pai), FALSE, FALSE,
-                                   0);
+                gtk_flow_box_insert(GTK_FLOW_BOX(fflow),
+                                    tile_image_medium(f.pai), -1);
             for (const auto &c : f.consumed)
-                gtk_box_pack_start(GTK_BOX(hand), tile_image(c), FALSE, FALSE, 0);
+                gtk_flow_box_insert(GTK_FLOW_BOX(fflow),
+                                    tile_image_medium(c), -1);
         }
+        gtk_box_pack_start(GTK_BOX(frow), fflow, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(left), frow, FALSE, FALSE, 0);
     }
-    gtk_box_pack_start(GTK_BOX(card), hand, FALSE, FALSE, 0);
 
     // Actual vs expected
-    GtkWidget *cmp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *cmp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_box_pack_start(GTK_BOX(cmp), dim_label("Факт:"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(cmp), moves_widget(e.actual), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(cmp), dim_label("   Лучше:"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(cmp), moves_widget(e.expected), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), cmp, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(left), cmp, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(body), left, TRUE, TRUE, 0);
+
+    GtkWidget *right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_size_request(right, 318, -1);
+    gtk_widget_set_valign(right, GTK_ALIGN_START);
 
     if (e.details.empty()) {
-        gtk_box_pack_start(GTK_BOX(card),
+        gtk_box_pack_start(GTK_BOX(right),
                            dim_label("Нет подробных оценок для этой раздачи."),
                            FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(body), right, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(card), body, FALSE, FALSE, 0);
         return card;
     }
 
@@ -1191,10 +1243,10 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         if (c.has_review) best = std::max(best, c.pt_exp_total);
 
     GtkWidget *thead = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    GtkWidget *h_action = fixed_label("Ход", 150, true);
-    GtkWidget *h_risk = fixed_label("Риск", 90, true);
-    GtkWidget *h_ev = fixed_label("EV", 90, true);
-    GtkWidget *h_delta = fixed_label("ΔEV", 80, true);
+    GtkWidget *h_action = fixed_label("Ход", 105, true);
+    GtkWidget *h_risk = fixed_label("Риск", 75, true);
+    GtkWidget *h_ev = fixed_label("EV", 70, true);
+    GtkWidget *h_delta = fixed_label("ΔEV", 55, true);
     gtk_widget_set_tooltip_text(h_risk, "危険度: вероятность, что соперник выиграет на этом сбросе");
     gtk_widget_set_tooltip_text(h_ev, "期待値: ожидаемая полезность после хода");
     gtk_widget_set_tooltip_text(h_delta, "Отставание от лучшего хода по EV");
@@ -1202,7 +1254,7 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
     gtk_box_pack_start(GTK_BOX(thead), h_risk, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(thead), h_ev, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(thead), h_delta, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), thead, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(right), thead, FALSE, FALSE, 0);
 
     Move expected_move = e.expected.empty() ? Move{} : e.expected.front();
     Move actual_move = e.actual.empty() ? Move{} : e.actual.front();
@@ -1212,22 +1264,22 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         if (!e.details[i].moves.empty()) valid.push_back(i);
 
     std::vector<bool> shown(e.details.size(), false);
-    int top = std::min<int>(3, (int)valid.size());
+    int top = std::min<int>(6, (int)valid.size());
     for (int i = 0; i < top; i++) {
         int idx = valid[i];
-        gtk_box_pack_start(GTK_BOX(card),
-                           build_candidate_row(e.details[idx], best, expected_move,
-                                               actual_move),
+        gtk_box_pack_start(GTK_BOX(right),
+                           build_candidate_row(e.details[idx], best,
+                                               expected_move, actual_move),
                            FALSE, FALSE, 0);
         shown[idx] = true;
     }
 
-    // Keep the actual move visible even if it is outside the top 3.
+    // Keep the actual move visible even if it is outside the top 6.
     if (!actual_move.type.empty()) {
         for (int idx : valid) {
             if (shown[idx]) continue;
             if (!same_move(e.details[idx].moves.front(), actual_move)) continue;
-            gtk_box_pack_start(GTK_BOX(card),
+            gtk_box_pack_start(GTK_BOX(right),
                                build_candidate_row(e.details[idx], best,
                                                    expected_move, actual_move),
                                FALSE, FALSE, 0);
@@ -1255,9 +1307,11 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
                                FALSE, FALSE, 0);
         }
         gtk_container_add(GTK_CONTAINER(expander), box);
-        gtk_box_pack_start(GTK_BOX(card), expander, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(right), expander, FALSE, FALSE, 0);
     }
 
+    gtk_box_pack_start(GTK_BOX(body), right, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), body, FALSE, FALSE, 0);
     return card;
 }
 
