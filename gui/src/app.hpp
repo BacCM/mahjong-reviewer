@@ -102,6 +102,7 @@ private:
     void open_majsoul_dialog();
     bool start_token_listener();
     void stop_token_listener();
+    void stop_token_wait();
     void request_amae_token();
     bool apply_amae_token(const std::string &raw, const std::string &origin);
     void start_majsoul_fetch(const std::vector<std::string> &links,
@@ -160,6 +161,7 @@ private:
     static gboolean on_token_tick(gpointer);
     static void on_majsoul_stdout(GObject *, GAsyncResult *, gpointer);
     static void on_majsoul_wait(GObject *, GAsyncResult *, gpointer);
+    void maybe_finish_majsoul();
     static gboolean on_majsoul_timer(gpointer);
     static void on_batch_start(GtkButton *, gpointer);
     static void on_batch_stop(GtkButton *, gpointer);
@@ -289,6 +291,9 @@ private:
     std::string majsoul_status_;
     guint majsoul_timer_ = 0;
     gint64 majsoul_start_us_ = 0;
+    bool majsoul_proc_done_ = false;
+    bool majsoul_stream_done_ = false;
+    bool majsoul_finished_ = false;
     size_t batch_total_ = 0;
     size_t batch_processed_ = 0;
     int batch_active_ = 0;

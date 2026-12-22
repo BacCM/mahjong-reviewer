@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mahjong Reviewer — список игр из amae-koromo
 // @namespace    https://github.com/BacCM/mahjong-reviewer
-// @version      1.2.0
+// @version      1.3.0
 // @description  Собирает UUID игр со страницы игрока amae-koromo (雀魂牌谱屋), сохраняет список и передаёт токен в Mahjong Reviewer.
 // @match        https://amae-koromo.sapk.ch/*
 // @match        https://saki.sapk.ch/*
@@ -27,10 +27,13 @@
   const STORAGE_KEY = 'mr_amae_uuids_v1';
   const UUID_RE = /^[0-9]{6}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const TOKEN_URL = 'http://127.0.0.1:47653/amae-token';
+  const GAMES_URL = 'http://127.0.0.1:47653/amae-games';
 
   let lastToken = '';
   let tokenSent = false;
   let tokenError = '';
+  let lastGamesSentCount = -1;
+  let lastGamesSentAt = 0;
 
   function normalizeBearer(value) {
     if (typeof value !== 'string') return '';
@@ -107,6 +110,59 @@
     } catch (e) {
       onErr();
     }
+  }
+
+  function sendGamesToApp() {
+    if (!uuids.length) return;
+    const list = uuids
+      .slice()
+      .sort((a, b) => String(b).slice(0, 6).localeCompare(String(a).slice(0, 6)));
+    const payload = JSON.stringify({ uuids: list });
+    const mark = (status) => {
+      if (status === 200) {
+        lastGamesSentCount = uuids.length;
+        lastGamesSentAt = Date.now();
+      }
+    };
+    const headers = { 'Content-Type': 'application/json' };
+    try {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url: GAMES_URL,
+          headers,
+          data: payload,
+          onload: (r) => mark(r && r.status),
+          onerror: () => {},
+        });
+        return;
+      }
+      if (
+        typeof GM !== 'undefined' &&
+        GM &&
+        typeof GM.xmlHttpRequest === 'function'
+      ) {
+        const maybe = GM.xmlHttpRequest({
+          method: 'POST',
+          url: GAMES_URL,
+          headers,
+          data: payload,
+          onload: (r) => mark(r && r.status),
+          onerror: () => {},
+        });
+        if (maybe && typeof maybe.then === 'function') {
+          maybe
+            .then((r) => mark(r && r.status))
+            .catch(() => {});
+        }
+        return;
+      }
+      if (typeof fetch === 'function') {
+        fetch(GAMES_URL, { method: 'POST', headers, body: payload })
+          .then((r) => mark(r.status))
+          .catch(() => {});
+      }
+    } catch (e) {}
   }
 
   function captureAuth(value) {
@@ -250,10 +306,17 @@
     }
   }
 
-  // Keep sending the token while this page is open: the app may start
-  // listening after the page has already obtained a token.
+  // Keep sending the token and the collected UUID list while this page is
+  // open: the app listens in the background and may be opened later.
   setInterval(() => {
     if (lastToken) sendTokenToApp(lastToken);
+    if (
+      uuids.length &&
+      (uuids.length !== lastGamesSentCount ||
+        Date.now() - lastGamesSentAt > 10000)
+    ) {
+      sendGamesToApp();
+    }
   }, 2500);
 
   // Also pull UUIDs from fetched links/JSON in DOM occasionally (in case API

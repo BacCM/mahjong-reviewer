@@ -529,6 +529,7 @@ App::App() {
     load_settings();
     tile_set_large(large_tiles_);
     show_start();
+    start_token_listener();
 }
 
 App::~App() {
@@ -3208,7 +3209,7 @@ void App::queue_batch_start() {
 }
 
 bool App::start_token_listener() {
-    stop_token_listener();
+    if (token_listener_) return true;
     GError *err = nullptr;
     GSocketListener *listener = g_socket_listener_new();
     GInetAddress *addr = g_inet_address_new_from_string("127.0.0.1");
@@ -3232,14 +3233,10 @@ bool App::start_token_listener() {
     token_cancel_ = g_cancellable_new();
     g_socket_listener_accept_async(listener, token_cancel_, on_token_accept,
                                    this);
-    token_timeout_ = g_timeout_add_seconds(300, on_token_timeout, this);
-    token_wait_start_us_ = g_get_monotonic_time();
-    token_wait_timer_ = g_timeout_add(500, on_token_tick, this);
-    if (token_dialog_stop_) gtk_widget_set_sensitive(token_dialog_stop_, TRUE);
     return true;
 }
 
-void App::stop_token_listener() {
+void App::stop_token_wait() {
     if (token_timeout_) {
         g_source_remove(token_timeout_);
         token_timeout_ = 0;
@@ -3248,6 +3245,11 @@ void App::stop_token_listener() {
         g_source_remove(token_wait_timer_);
         token_wait_timer_ = 0;
     }
+    if (token_dialog_stop_) gtk_widget_set_sensitive(token_dialog_stop_, FALSE);
+}
+
+void App::stop_token_listener() {
+    stop_token_wait();
     if (token_cancel_) {
         g_cancellable_cancel(token_cancel_);
         g_object_unref(token_cancel_);
@@ -3258,7 +3260,6 @@ void App::stop_token_listener() {
         g_object_unref(token_listener_);
         token_listener_ = nullptr;
     }
-    if (token_dialog_stop_) gtk_widget_set_sensitive(token_dialog_stop_, FALSE);
 }
 
 gboolean App::on_token_tick(gpointer user_data) {
@@ -3282,7 +3283,7 @@ gboolean App::on_token_tick(gpointer user_data) {
 
 void App::on_stop_amae_token(GtkButton *, gpointer user_data) {
     App *self = static_cast<App *>(user_data);
-    self->stop_token_listener();
+    self->stop_token_wait();
     if (self->token_dialog_status_)
         gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
                            "Ожидание токена остановлено.");
@@ -3348,7 +3349,7 @@ void App::on_token_from_file(GtkButton *, gpointer user_data) {
                 std::string text(contents, len);
                 g_free(contents);
                 if (self->apply_amae_token(text, "файл"))
-                    self->stop_token_listener();
+                    self->stop_token_wait();
             } else if (self->token_dialog_status_) {
                 gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
                                    "Не удалось прочитать выбранный файл.");
@@ -3372,7 +3373,7 @@ void App::on_token_from_clipboard(GtkButton *, gpointer user_data) {
     std::string raw = text;
     g_free(text);
     if (self->apply_amae_token(raw, "буфер обмена"))
-        self->stop_token_listener();
+        self->stop_token_wait();
 }
 
 void App::request_amae_token() {
@@ -3382,6 +3383,11 @@ void App::request_amae_token() {
                          : "";
     if (id.empty()) id = "120152999";
     if (!start_token_listener()) return;
+    stop_token_wait();
+    token_timeout_ = g_timeout_add_seconds(300, on_token_timeout, this);
+    token_wait_start_us_ = g_get_monotonic_time();
+    token_wait_timer_ = g_timeout_add(500, on_token_tick, this);
+    if (token_dialog_stop_) gtk_widget_set_sensitive(token_dialog_stop_, TRUE);
     if (token_dialog_status_)
         gtk_label_set_text(
             GTK_LABEL(token_dialog_status_),
@@ -3404,7 +3410,7 @@ void App::request_amae_token() {
     if (!launched) {
         std::string msg = err ? err->message : "не удалось запустить";
         if (err) g_error_free(err);
-        stop_token_listener();
+        stop_token_wait();
         if (token_dialog_status_)
             gtk_label_set_text(
                 GTK_LABEL(token_dialog_status_),
@@ -3421,7 +3427,7 @@ void App::on_get_amae_token(GtkButton *, gpointer user_data) {
 gboolean App::on_token_timeout(gpointer user_data) {
     App *self = static_cast<App *>(user_data);
     self->token_timeout_ = 0;
-    self->stop_token_listener();
+    self->stop_token_wait();
     if (self->token_dialog_status_)
         gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
                            "Время ожидания токена истекло. Нажмите «Получить "
@@ -3479,7 +3485,7 @@ void App::on_token_accept(GObject *source, GAsyncResult *res,
         req.append(buf, (size_t)n);
     }
 
-    bool token_ok = false;
+    bool req_ok = false;
     size_t hdr_end = req.find("\r\n\r\n");
     size_t sep_len = 4;
     if (hdr_end == std::string::npos) {
@@ -3491,11 +3497,21 @@ void App::on_token_accept(GObject *source, GAsyncResult *res,
         size_t body_start = hdr_end + sep_len;
         long content_len = 0;
         bool is_post = false;
+        std::string req_path;
         std::istringstream hs(head);
         std::string line;
         if (std::getline(hs, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            is_post = line.rfind("POST ", 0) == 0;
+            auto sp1 = line.find(' ');
+            if (sp1 != std::string::npos && line.rfind("POST ", 0) == 0) {
+                is_post = true;
+                auto sp2 = line.find(' ', sp1 + 1);
+                req_path = line.substr(
+                    sp1 + 1, sp2 == std::string::npos ? std::string::npos
+                                                      : sp2 - sp1 - 1);
+                auto q = req_path.find('?');
+                if (q != std::string::npos) req_path.resize(q);
+            }
         }
         while (std::getline(hs, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -3507,9 +3523,9 @@ void App::on_token_accept(GObject *source, GAsyncResult *res,
                 c = (char)std::tolower((unsigned char)c);
             if (k == "content-length") content_len = std::atol(v.c_str());
         }
-        if (content_len < 0 || content_len > 65536) content_len = 0;
+        if (content_len < 0 || content_len > 200000) content_len = 0;
         while ((long)(req.size() - body_start) < content_len &&
-               req.size() < 131072) {
+               req.size() < 262144) {
             GError *e = nullptr;
             gssize n = g_socket_receive(sock, buf, sizeof(buf), nullptr, &e);
             if (e) {
@@ -3519,38 +3535,71 @@ void App::on_token_accept(GObject *source, GAsyncResult *res,
             if (n <= 0) break;
             req.append(buf, (size_t)n);
         }
+        dbg("local http: path=" + req_path + " post=" +
+            std::to_string((int)is_post) + " content_len=" +
+            std::to_string(content_len) + " req=" +
+            std::to_string(req.size()) + " body_start=" +
+            std::to_string(body_start));
         if (is_post && content_len > 0 &&
             req.size() >= body_start + (size_t)content_len) {
             std::string body =
                 req.substr(body_start, (size_t)content_len);
-            std::string token;
-            try {
-                auto j = nlohmann::json::parse(body);
-                token = trimmed(j.value("token", ""));
-            } catch (const std::exception &) {
+            if (req_path == "/amae-token") {
+                std::string token;
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    token = trimmed(j.value("token", ""));
+                } catch (const std::exception &) {
+                }
+                std::string low = token;
+                for (char &c : low)
+                    c = (char)std::tolower((unsigned char)c);
+                if (low.rfind("bearer ", 0) == 0)
+                    token = trimmed(token.substr(7));
+                if (token.size() >= 16) {
+                    req_ok = self->apply_amae_token(token, "userscript");
+                    if (req_ok) self->stop_token_wait();
+                } else if (self->token_dialog_status_) {
+                    gtk_label_set_text(
+                        GTK_LABEL(self->token_dialog_status_),
+                        "Userscript прислал некорректный токен.");
+                }
+            } else if (req_path == "/amae-games") {
+                std::vector<std::string> list;
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    auto u = j.find("uuids");
+                    if (u != j.end() && u->is_array()) {
+                        for (const auto &v : *u) {
+                            if (!v.is_string()) continue;
+                            std::string s = trimmed(v.get<std::string>());
+                            if (s.size() >= 10 && list.size() < 1000)
+                                list.push_back(s);
+                        }
+                    }
+                } catch (const std::exception &) {
+                }
+                dbg("local http games count=" + std::to_string(list.size()));
+                if (!list.empty()) {
+                    std::string dir = app_home() + "/downloads";
+                    g_mkdir_with_parents(dir.c_str(), 0700);
+                    std::string path = dir + "/amae-games.txt";
+                    std::string content;
+                    for (const auto &s : list) content += s + "\n";
+                    if (g_file_set_contents(path.c_str(), content.c_str(),
+                                            (gssize)content.size(), nullptr))
+                        req_ok = true;
+                }
             }
-            std::string low = token;
-            for (char &c : low)
-                c = (char)std::tolower((unsigned char)c);
-            if (low.rfind("bearer ", 0) == 0)
-                token = trimmed(token.substr(7));
-            if (token.size() >= 16)
-                token_ok = self->apply_amae_token(token, "userscript");
-            else if (self->token_dialog_status_)
-                gtk_label_set_text(
-                    GTK_LABEL(self->token_dialog_status_),
-                    "Userscript прислал некорректный токен.");
         }
     }
-    if (token_ok)
+    if (req_ok)
         send_reply("200 OK", "{\"ok\":true}");
     else
         send_reply("400 Bad Request", "{\"ok\":false}");
     g_io_stream_close(G_IO_STREAM(conn), nullptr, nullptr);
     g_object_unref(conn);
-    if (token_ok) {
-        self->stop_token_listener();
-    } else if (self->token_listener_ && self->token_cancel_) {
+    if (self->token_listener_ && self->token_cancel_) {
         g_socket_listener_accept_async(self->token_listener_,
                                        self->token_cancel_, on_token_accept,
                                        self);
@@ -3724,7 +3773,7 @@ void App::open_majsoul_dialog() {
             }
         }
         if (links.empty() && amae_id.empty()) {
-            stop_token_listener();
+            stop_token_wait();
             token_dialog_amae_entry_ = nullptr;
             token_dialog_token_entry_ = nullptr;
             token_dialog_status_ = nullptr;
@@ -3745,7 +3794,7 @@ void App::open_majsoul_dialog() {
             settings_changed = true;
         }
         if (settings_changed) save_settings();
-        stop_token_listener();
+        stop_token_wait();
         token_dialog_amae_entry_ = nullptr;
         token_dialog_token_entry_ = nullptr;
         token_dialog_status_ = nullptr;
@@ -3754,7 +3803,7 @@ void App::open_majsoul_dialog() {
         start_majsoul_fetch(links, amae_id, depth, amae_token);
         return;
     }
-    stop_token_listener();
+    stop_token_wait();
     token_dialog_amae_entry_ = nullptr;
     token_dialog_token_entry_ = nullptr;
     token_dialog_status_ = nullptr;
@@ -3771,18 +3820,38 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
         show_error("Не найден mr-fetch. Соберите tools/mr-fetch.");
         return;
     }
+    std::vector<std::string> effective_links = links;
+    std::string effective_amae = amae_player;
+    int limit = depth > 0 ? depth : 20;
+    if (effective_links.empty() && !amae_player.empty()) {
+        std::string games_path = app_home() + "/downloads/amae-games.txt";
+        GStatBuf st;
+        gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+        bool fresh = g_stat(games_path.c_str(), &st) == 0 &&
+                     now - (gint64)st.st_mtime <= 900;
+        if (fresh) {
+            std::ifstream gf(games_path);
+            std::string line;
+            while ((int)effective_links.size() < limit &&
+                   std::getline(gf, line)) {
+                std::string t = trimmed(line);
+                if (!t.empty()) effective_links.push_back(t);
+            }
+            if (!effective_links.empty()) effective_amae.clear();
+        }
+    }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
-    if (!amae_player.empty()) {
+    if (!effective_amae.empty()) {
         args.push_back("--amae-player");
-        args.push_back(amae_player);
+        args.push_back(effective_amae);
         args.push_back("--count");
-        args.push_back(std::to_string(depth > 0 ? depth : 20));
+        args.push_back(std::to_string(limit));
     }
     if (!amae_token.empty()) {
         args.push_back("--amae-token");
         args.push_back(amae_token);
     }
-    for (const auto &l : links) args.push_back(l);
+    for (const auto &l : effective_links) args.push_back(l);
     std::vector<const char *> argv;
     for (const auto &a : args) argv.push_back(a.c_str());
     argv.push_back(nullptr);
@@ -3806,16 +3875,24 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     majsoul_added_ = 0;
     majsoul_skipped_ = 0;
     majsoul_error_.clear();
+    majsoul_proc_done_ = false;
+    majsoul_stream_done_ = false;
+    majsoul_finished_ = false;
     majsoul_status_ = "Скачивание из Mahjong Soul…";
     majsoul_start_us_ = g_get_monotonic_time();
     majsoul_total_ =
-        !links.empty() ? links.size() : (size_t)(depth > 0 ? depth : 20);
+        !effective_links.empty() ? effective_links.size() : (size_t)limit;
     gtk_widget_set_sensitive(batch_start_button_, FALSE);
     gtk_widget_set_sensitive(batch_stop_button_, TRUE);
     if (batch_majsoul_button_) gtk_widget_set_sensitive(batch_majsoul_button_, FALSE);
     batch_log_clear();
-    batch_log_append(amae_player.empty() ? "Запуск mr-fetch…"
-                                         : "Запуск mr-fetch (amae ID " + amae_player + ")…");
+    if (!effective_amae.empty())
+        batch_log_append("Запуск mr-fetch (amae ID " + effective_amae + ")…");
+    else if (!effective_links.empty() && links.empty())
+        batch_log_append("Запуск mr-fetch (список amae-games.txt, " +
+                         std::to_string(effective_links.size()) + " игр)…");
+    else
+        batch_log_append("Запуск mr-fetch…");
     if (batch_label_)
         gtk_label_set_text(GTK_LABEL(batch_label_), majsoul_status_.c_str());
     if (majsoul_timer_) g_source_remove(majsoul_timer_);
@@ -3841,7 +3918,15 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
     gchar *line =
         g_data_input_stream_read_line_finish_utf8(stream, res, nullptr, &err);
     if (err) g_error_free(err);
-    if (!line) return;
+    if (!line) {
+        self->majsoul_stream_done_ = true;
+        if (self->majsoul_stream_) {
+            g_object_unref(self->majsoul_stream_);
+            self->majsoul_stream_ = nullptr;
+        }
+        self->maybe_finish_majsoul();
+        return;
+    }
     std::string text = line;
     g_free(line);
     nlohmann::json ev;
@@ -3953,29 +4038,31 @@ void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
     GError *err = nullptr;
     g_subprocess_wait_finish(G_SUBPROCESS(source), res, &err);
     if (err) g_error_free(err);
-    if (self->majsoul_timer_) {
-        g_source_remove(self->majsoul_timer_);
-        self->majsoul_timer_ = 0;
-    }
-    if (self->majsoul_stream_) {
-        g_object_unref(self->majsoul_stream_);
-        self->majsoul_stream_ = nullptr;
-    }
+    self->majsoul_proc_done_ = true;
     if (self->majsoul_proc_) {
         g_object_unref(self->majsoul_proc_);
         self->majsoul_proc_ = nullptr;
     }
-    gtk_widget_set_sensitive(self->batch_start_button_, TRUE);
-    gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
-    if (self->batch_majsoul_button_)
-        gtk_widget_set_sensitive(self->batch_majsoul_button_, TRUE);
-    if (self->batch_label_ && !self->majsoul_status_.empty())
-        gtk_label_set_text(GTK_LABEL(self->batch_label_),
-                           self->majsoul_status_.c_str());
-    self->batch_refresh_progress();
-    if (self->majsoul_added_ + self->majsoul_skipped_ == 0 &&
-        !self->majsoul_error_.empty()) {
-        std::string err = self->majsoul_error_;
+    self->maybe_finish_majsoul();
+}
+
+void App::maybe_finish_majsoul() {
+    if (!majsoul_proc_done_ || !majsoul_stream_done_ || majsoul_finished_)
+        return;
+    majsoul_finished_ = true;
+    if (majsoul_timer_) {
+        g_source_remove(majsoul_timer_);
+        majsoul_timer_ = 0;
+    }
+    gtk_widget_set_sensitive(batch_start_button_, TRUE);
+    gtk_widget_set_sensitive(batch_stop_button_, FALSE);
+    if (batch_majsoul_button_)
+        gtk_widget_set_sensitive(batch_majsoul_button_, TRUE);
+    if (batch_label_ && !majsoul_status_.empty())
+        gtk_label_set_text(GTK_LABEL(batch_label_), majsoul_status_.c_str());
+    batch_refresh_progress();
+    if (majsoul_added_ + majsoul_skipped_ == 0 && !majsoul_error_.empty()) {
+        std::string err = majsoul_error_;
         if (err.find("10060") != std::string::npos ||
             err.find("407") != std::string::npos ||
             err.find("connect") != std::string::npos ||
@@ -3983,10 +4070,10 @@ void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
             err += "\n\nПроверьте прокси в Настройках (Настройки → Прокси) "
                    "или в файле proxy.txt.";
         }
-        self->show_error("Не удалось скачать игры:\n\n" + err);
+        show_error("Не удалось скачать игры:\n\n" + err);
         return;
     }
-    if (self->majsoul_added_ + self->majsoul_skipped_ > 0) {
+    if (majsoul_added_ + majsoul_skipped_ > 0) {
         g_timeout_add(
             250,
             [](gpointer p) -> gboolean {
@@ -3994,7 +4081,7 @@ void App::on_majsoul_wait(GObject *source, GAsyncResult *res,
                 if (!a->batch_proc_) a->batch_start();
                 return G_SOURCE_REMOVE;
             },
-            self);
+            this);
     }
 }
 
