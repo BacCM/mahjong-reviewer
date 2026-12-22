@@ -227,6 +227,33 @@ GdkPixbuf *small_pixbuf(const std::string &code, bool highlight) {
     return pb;
 }
 
+GdkPixbuf *small_marked_pixbuf(const std::string &code, bool highlight,
+                               bool tsumogiri) {
+    if (!tsumogiri) return small_pixbuf(code, highlight);
+    std::string key = code + (highlight ? "#hl" : "") + "#y" +
+                      (g_large ? "#L" : "#S");
+    auto &c = small_cache();
+    auto it = c.find(key);
+    if (it != c.end()) return it->second;
+    GdkPixbuf *base = small_pixbuf(code, highlight);
+    const int w = 20, h = 28;
+    cairo_surface_t *surface =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(surface);
+    gdk_cairo_set_source_pixbuf(cr, base, 0, 0);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 0.92, 0.76, 0.12);
+    cairo_set_line_width(cr, highlight ? 1.6 : 2.0);
+    double inset = highlight ? 3.0 : 1.2;
+    rounded_rect(cr, inset, inset, w - 2 * inset, h - 2 * inset, 3.0);
+    cairo_stroke(cr);
+    cairo_destroy(cr);
+    GdkPixbuf *pb = gdk_pixbuf_get_from_surface(surface, 0, 0, w, h);
+    cairo_surface_destroy(surface);
+    c[key] = pb;
+    return pb;
+}
+
 std::unordered_map<std::string, GdkPixbuf *> &small_rotated_cache() {
     static std::unordered_map<std::string, GdkPixbuf *> c;
     return c;
@@ -394,6 +421,36 @@ GtkWidget *tile_image_small_rotated(const std::string &code, int rotation,
         GdkPixbuf *base = small_pixbuf(code, highlight);
         pb = rotate_pixbuf(base, rotation);
         c[key] = pb;
+    }
+    GtkWidget *img = gtk_image_new_from_pixbuf(pb);
+    gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+    std::string name = tile_tooltip(code);
+    if (!name.empty()) gtk_widget_set_tooltip_text(img, name.c_str());
+    return img;
+}
+
+GtkWidget *tile_image_small_rotated_marked(const std::string &code,
+                                           int rotation, bool highlight,
+                                           bool tsumogiri) {
+    if (!tsumogiri)
+        return tile_image_small_rotated(code, rotation, highlight);
+    rotation = ((rotation % 360) + 360) % 360;
+    GdkPixbuf *pb = nullptr;
+    if (rotation == 0) {
+        pb = small_marked_pixbuf(code, highlight, true);
+    } else {
+        std::string key = code + (highlight ? "#hl" : "") + "#y" +
+                          (g_large ? "#L" : "#S") + "@" +
+                          std::to_string(rotation);
+        auto &c = small_rotated_cache();
+        auto it = c.find(key);
+        if (it != c.end()) {
+            pb = it->second;
+        } else {
+            GdkPixbuf *base = small_marked_pixbuf(code, highlight, true);
+            pb = rotate_pixbuf(base, rotation);
+            c[key] = pb;
+        }
     }
     GtkWidget *img = gtk_image_new_from_pixbuf(pb);
     gtk_widget_set_valign(img, GTK_ALIGN_CENTER);

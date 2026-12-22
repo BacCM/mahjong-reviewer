@@ -229,7 +229,7 @@ window { background-color: #f4f3ef; }
 .board-seat { padding: 4px 6px; border-radius: 7px; }
 .board-self { background-color: #edf3ff; }
 .board-event { background-color: #fff3d2; }
-.board-center { background-color: #f4f3ef; border: 1px solid #ddd8cc; border-radius: 8px; padding: 6px 10px; }
+.board-center { background-color: #f4f3ef; border: 1px solid #ddd8cc; border-radius: 8px; padding: 0; }
 .card { transition: none; }
 .card-selected { border-color: #2f6fd0; border-width: 2px; background-color: #fffdf5; }
 .badge { border-radius: 10px; padding: 2px 10px; font-weight: bold; }

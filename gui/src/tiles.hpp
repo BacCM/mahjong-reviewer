@@ -28,6 +28,11 @@ GtkWidget *tile_image_medium_rotated(const std::string &code, int rotation,
 GtkWidget *tile_image_small_rotated(const std::string &code, int rotation,
                                     bool highlight = false);
 
+// Compact river tile: optional gold highlight and yellow tsumogiri frame.
+GtkWidget *tile_image_small_rotated_marked(const std::string &code,
+                                           int rotation, bool highlight,
+                                           bool tsumogiri);
+
 // Face-down tile backs (medium 32x45 and small 20x28).
 GtkWidget *tile_image_medium_back();
 GtkWidget *tile_image_small_back();
