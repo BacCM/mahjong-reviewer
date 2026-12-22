@@ -32,3 +32,6 @@ GtkWidget *tile_image_small_rotated(const std::string &code, int rotation,
 GtkWidget *tile_image_medium_back();
 GtkWidget *tile_image_small_back();
 GtkWidget *tile_image_small_back_rotated(int rotation);
+
+// Small 1000-point riichi stick used by the table overview.
+GtkWidget *riichi_stick_image();

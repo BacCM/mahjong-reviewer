@@ -403,15 +403,13 @@ void parse_mjai_tables(const json &j, Report &out) {
             if (!dm.empty()) cur.dora.push_back(dm);
         } else if (type == "reach") {
             int actor = (int)num_or(ev, "actor", -1);
-            if (actor >= 0 && actor < 4) {
-                pending_riichi[actor] = true;
-                cur.players[actor].riichi = true;
-            }
+            if (actor >= 0 && actor < 4) pending_riichi[actor] = true;
         } else if (type == "reach_accepted") {
             int actor = (int)num_or(ev, "actor", -1);
             if (actor >= 0 && actor < 4) {
                 cur.players[actor].riichi = true;
                 pending_riichi[actor] = false;
+                cur.kyotaku++;
             }
         }
     }
@@ -1270,11 +1268,17 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
     ls << " · " << esc_markup(p.name.empty() ? "—" : p.name) << "</b> · "
        << t.scores[actor];
     if (actor == t.oya) ls << " · дилер";
-    if (p.riichi)
-        ls << " · <span foreground=\"#b23a2f\"><b>риичи</b></span>";
+    GtkWidget *head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     GtkWidget *nl = gtk_label_new(nullptr);
     gtk_label_set_markup(GTK_LABEL(nl), ls.str().c_str());
-    gtk_box_pack_start(GTK_BOX(box), nl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(head), nl, FALSE, FALSE, 0);
+    if (p.riichi) {
+        GtkWidget *stick = riichi_stick_image();
+        gtk_widget_set_valign(stick, GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(stick, "Риичи");
+        gtk_box_pack_start(GTK_BOX(head), stick, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(box), head, FALSE, FALSE, 0);
 
     if (!p.melds.empty()) {
         GtkWidget *mrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -1303,30 +1307,51 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
     };
 
     if (seat_off == 1 || seat_off == 3) {
-        // Left/right rivers: columns of 6 rotated tiles.
+        // Left/right rivers: columns of 6 rotated tiles. The first column is
+        // nearest the table center; later columns move toward the player.
+        // seat_off 1 (right): center is left, player's left-to-right is
+        // bottom-to-top. seat_off 3 (left): center is right, player's
+        // left-to-right is top-to-bottom.
         GtkWidget *cols = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-        int start_c = seat_off == 1 ? chunks - 1 : 0;
-        int end_c = seat_off == 1 ? -1 : chunks;
-        int step = seat_off == 1 ? -1 : 1;
+        int start_c = seat_off == 1 ? 0 : chunks - 1;
+        int end_c = seat_off == 1 ? chunks : -1;
+        int step = seat_off == 1 ? 1 : -1;
         for (int c = start_c; c != end_c; c += step) {
             GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
-            for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
-                gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i), FALSE,
-                                   FALSE, 0);
+            if (seat_off == 1) {
+                for (int i = std::min(n, (c + 1) * per_row) - 1;
+                     i >= c * per_row; --i)
+                    gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i),
+                                       FALSE, FALSE, 0);
+            } else {
+                for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
+                    gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i),
+                                       FALSE, FALSE, 0);
+            }
             gtk_box_pack_start(GTK_BOX(cols), col, FALSE, FALSE, 0);
         }
         gtk_box_pack_start(GTK_BOX(box), cols, FALSE, FALSE, 0);
     } else {
-        // Top/bottom rivers: rows of 6; first row is nearest the player.
+        // Top/bottom rivers: rows of 6. The first row is nearest the table
+        // center; later rows move toward the player. seat_off 0 (bottom):
+        // center is above, left-to-right is normal. seat_off 2 (top): center
+        // is below, left-to-right is mirrored (right-to-left on screen).
         GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
-        int start_c = seat_off == 0 ? chunks - 1 : 0;
-        int end_c = seat_off == 0 ? -1 : chunks;
-        int step = seat_off == 0 ? -1 : 1;
+        int start_c = seat_off == 0 ? 0 : chunks - 1;
+        int end_c = seat_off == 0 ? chunks : -1;
+        int step = seat_off == 0 ? 1 : -1;
         for (int c = start_c; c != end_c; c += step) {
             GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
-            for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
-                gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i), FALSE,
-                                   FALSE, 0);
+            if (seat_off == 2) {
+                for (int i = std::min(n, (c + 1) * per_row) - 1;
+                     i >= c * per_row; --i)
+                    gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i),
+                                       FALSE, FALSE, 0);
+            } else {
+                for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
+                    gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i),
+                                       FALSE, FALSE, 0);
+            }
             gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
         }
         gtk_box_pack_start(GTK_BOX(box), rows, FALSE, FALSE, 0);
@@ -1344,7 +1369,6 @@ GtkWidget *ReportView::build_board_center(const Entry &e) const {
 
     std::ostringstream hs;
     hs << "<b>" << kyoku_label(t.kyoku) << "</b> · хонба " << t.honba;
-    if (t.kyotaku > 0) hs << " · киотаку " << t.kyotaku;
     GtkWidget *hl = gtk_label_new(nullptr);
     gtk_label_set_markup(GTK_LABEL(hl), hs.str().c_str());
     gtk_box_pack_start(GTK_BOX(box), hl, FALSE, FALSE, 0);
@@ -1353,6 +1377,23 @@ GtkWidget *ReportView::build_board_center(const Entry &e) const {
         gtk_label_new(("Осталось тайлов: " + std::to_string(e.tiles_left)).c_str());
     gtk_style_context_add_class(gtk_widget_get_style_context(left), "dim");
     gtk_box_pack_start(GTK_BOX(box), left, FALSE, FALSE, 0);
+
+    if (t.kyotaku > 0) {
+        GtkWidget *krow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+        gtk_box_pack_start(GTK_BOX(krow), dim_label("Киотаку:"), FALSE, FALSE,
+                           0);
+        int shown = std::min(t.kyotaku, 4);
+        for (int i = 0; i < shown; i++)
+            gtk_box_pack_start(GTK_BOX(krow), riichi_stick_image(), FALSE,
+                               FALSE, 0);
+        GtkWidget *kcount =
+            gtk_label_new(("×" + std::to_string(t.kyotaku)).c_str());
+        gtk_box_pack_start(GTK_BOX(krow), kcount, FALSE, FALSE, 0);
+        std::string tip = "Киотаку: " + std::to_string(t.kyotaku) +
+                          " × 1000 очков";
+        gtk_widget_set_tooltip_text(krow, tip.c_str());
+        gtk_box_pack_start(GTK_BOX(box), krow, FALSE, FALSE, 0);
+    }
 
     std::vector<std::string> doras;
     for (const auto &ind : t.dora) {

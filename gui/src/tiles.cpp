@@ -431,3 +431,50 @@ GtkWidget *tile_image_small_back_rotated(int rotation) {
     gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
     return img;
 }
+
+namespace {
+
+GdkPixbuf *riichi_stick_pixbuf() {
+    static GdkPixbuf *cached = nullptr;
+    if (cached) return cached;
+    const int w = 36, h = 12;
+    cairo_surface_t *surface =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(surface);
+
+    // Subtle drop shadow.
+    rounded_rect(cr, 1.5, 2.5, w - 3.0, 9.0, 4.5);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.18);
+    cairo_fill(cr);
+
+    // Ivory body with a dark rim and a small highlight.
+    rounded_rect(cr, 1.0, 1.0, w - 2.0, 9.0, 4.5);
+    cairo_set_source_rgb(cr, 0.97, 0.95, 0.89);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.34, 0.31, 0.26, 0.9);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    cairo_move_to(cr, 5.0, 2.7);
+    cairo_line_to(cr, w - 5.0, 2.7);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.85);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    // Red 1000-point dot in the center.
+    cairo_arc(cr, w / 2.0, 5.5, 2.1, 0, 2 * M_PI);
+    cairo_set_source_rgb(cr, 0.76, 0.19, 0.16);
+    cairo_fill(cr);
+
+    cairo_destroy(cr);
+    cached = gdk_pixbuf_get_from_surface(surface, 0, 0, w, h);
+    cairo_surface_destroy(surface);
+    return cached;
+}
+
+} // namespace
+
+GtkWidget *riichi_stick_image() {
+    GtkWidget *img = gtk_image_new_from_pixbuf(riichi_stick_pixbuf());
+    gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+    return img;
+}
