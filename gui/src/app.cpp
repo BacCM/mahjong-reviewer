@@ -3190,8 +3190,10 @@ void App::open_majsoul_dialog() {
     gtk_container_add(GTK_CONTAINER(area), box);
     GtkWidget *label = gtk_label_new(
         "Вставьте ссылки на реплеи (…?paipu=UUID_…) или UUID — по одной на строку,\n"
-        "либо укажите ID игрока amae-koromo и глубину. Нужен токен запасного аккаунта в\n"
-        "%LOCALAPPDATA%\\mahjong-reviewer\\majsoul-token.txt");
+        "либо укажите ID игрока amae-koromo и глубину. По умолчанию ID 120152999 и\n"
+        "глубина 20; если очистить ID и оставить текст пустым, берётся\n"
+        "~/mahjong-reviewer/downloads/links.txt. Нужен токен запасного аккаунта в\n"
+        "~/mahjong-reviewer/majsoul-token.txt");
     gtk_label_set_xalign(GTK_LABEL(label), 0.0);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
@@ -3203,11 +3205,14 @@ void App::open_majsoul_dialog() {
     gtk_grid_attach(GTK_GRID(amae_grid), amae_lbl, 0, 0, 1, 1);
     GtkWidget *amae_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(amae_entry),
-                                   "необязательно: например 120152999");
+                                   "по умолчанию 120152999");
     gtk_widget_set_hexpand(amae_entry, TRUE);
     gtk_widget_set_tooltip_text(amae_entry,
                                 "Список последних игр через индекс amae-koromo.sapk.ch");
-    gtk_entry_set_text(GTK_ENTRY(amae_entry), amae_player_.c_str());
+    gtk_entry_set_text(GTK_ENTRY(amae_entry),
+                       (amae_player_.empty() ? std::string("120152999")
+                                             : amae_player_)
+                           .c_str());
     gtk_grid_attach(GTK_GRID(amae_grid), amae_entry, 1, 0, 1, 1);
     GtkWidget *depth_lbl = gtk_label_new("Глубина (последних игр):");
     gtk_label_set_xalign(GTK_LABEL(depth_lbl), 0.0);
@@ -3294,8 +3299,19 @@ void App::open_majsoul_dialog() {
         std::string amae_token =
             trimmed(gtk_entry_get_text(GTK_ENTRY(tok_entry)));
         if (links.empty() && amae_id.empty()) {
+            std::string links_path = app_home() + "/downloads/links.txt";
+            std::ifstream lf(links_path);
+            std::string line;
+            while (std::getline(lf, line)) {
+                std::string t = trimmed(line);
+                if (!t.empty()) links.push_back(t);
+            }
+        }
+        if (links.empty() && amae_id.empty()) {
             gtk_widget_destroy(dialog);
-            show_error("Укажите ссылку/UUID, файл или ID игрока amae-koromo.");
+            show_error(
+                "Укажите ссылку/UUID, файл или ID игрока amae-koromo "
+                "(по умолчанию 120152999).");
             return;
         }
         bool settings_changed = false;
