@@ -23,3 +23,11 @@ GtkWidget *tile_image_medium(const std::string &code, bool highlight = false);
 // Medium tile rotated clockwise by rotation (0/90/180/270 degrees).
 GtkWidget *tile_image_medium_rotated(const std::string &code, int rotation,
                                      bool highlight = false);
+
+// Compact tile rotated clockwise by rotation (0/90/180/270 degrees).
+GtkWidget *tile_image_small_rotated(const std::string &code, int rotation,
+                                    bool highlight = false);
+
+// Face-down tile backs (medium 32x45 and small 20x28).
+GtkWidget *tile_image_medium_back();
+GtkWidget *tile_image_small_back();

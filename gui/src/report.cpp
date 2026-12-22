@@ -1083,13 +1083,12 @@ std::string esc_markup(const std::string &s) {
     return r;
 }
 
-GtkWidget *small_meld_widget(const Fuuro &f) {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
-    if (f.type != "ankan" && !f.pai.empty())
-        gtk_box_pack_start(GTK_BOX(box), tile_image_small(f.pai), FALSE, FALSE, 0);
-    for (const auto &c : f.consumed)
-        gtk_box_pack_start(GTK_BOX(box), tile_image_small(c), FALSE, FALSE, 0);
-    return box;
+int tile_sort_value(const std::string &code) {
+    if (code.size() < 2) return 10000;
+    char r = code[0], s = code[1];
+    int suit = s == 'm' ? 0 : (s == 'p' ? 1 : (s == 's' ? 2 : 3));
+    int rank = (r >= '1' && r <= '9') ? (r - '0') : 10;
+    return suit * 100 + rank;
 }
 
 std::string fuuro_type_label(const std::string &type) {
@@ -1101,27 +1100,104 @@ std::string fuuro_type_label(const std::string &type) {
     return type;
 }
 
-GtkWidget *own_meld_widget(const Fuuro &f, int self_id) {
+GtkWidget *build_meld_group(const Fuuro &f, int actor, bool small) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    gtk_widget_set_valign(box, GTK_ALIGN_END);
+    auto upright = [&](const std::string &code) -> GtkWidget * {
+        GtkWidget *w = small ? tile_image_small(code) : tile_image_medium(code);
+        gtk_widget_set_valign(w, GTK_ALIGN_END);
+        return w;
+    };
+    auto sideways = [&](const std::string &code) -> GtkWidget * {
+        GtkWidget *w = small ? tile_image_small_rotated(code, 90)
+                             : tile_image_medium_rotated(code, 90);
+        gtk_widget_set_valign(w, GTK_ALIGN_END);
+        return w;
+    };
+    auto back = [&]() -> GtkWidget * {
+        GtkWidget *w = small ? tile_image_small_back()
+                             : tile_image_medium_back();
+        gtk_widget_set_valign(w, GTK_ALIGN_END);
+        return w;
+    };
     int rel = -1;
-    if (f.target >= 0 && self_id >= 0)
-        rel = ((f.target - self_id) % 4 + 4) % 4;
-    int rot = 0;
-    if (rel == 1) rot = 90;
-    else if (rel == 2) rot = 180;
-    else if (rel == 3) rot = 270;
+    if (f.target >= 0 && actor >= 0)
+        rel = ((f.target - actor) % 4 + 4) % 4;
+
     if (f.type == "ankan") {
-        for (const auto &c : f.consumed)
-            gtk_box_pack_start(GTK_BOX(box), tile_image_medium(c), FALSE, FALSE,
-                               0);
-    } else {
-        if (!f.pai.empty())
-            gtk_box_pack_start(GTK_BOX(box),
-                               tile_image_medium_rotated(f.pai, rot), FALSE,
+        if (f.consumed.size() >= 4) {
+            gtk_box_pack_start(GTK_BOX(box), back(), FALSE, FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(box), upright(f.consumed[1]), FALSE,
                                FALSE, 0);
-        for (const auto &c : f.consumed)
-            gtk_box_pack_start(GTK_BOX(box), tile_image_medium(c), FALSE, FALSE,
-                               0);
+            gtk_box_pack_start(GTK_BOX(box), upright(f.consumed[2]), FALSE,
+                               FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(box), back(), FALSE, FALSE, 0);
+        } else {
+            for (const auto &c : f.consumed)
+                gtk_box_pack_start(GTK_BOX(box), upright(c), FALSE, FALSE, 0);
+        }
+    } else if (f.type == "chi") {
+        struct Item {
+            std::string code;
+            bool called;
+        };
+        std::vector<Item> items;
+        if (!f.pai.empty()) items.push_back({f.pai, true});
+        for (const auto &c : f.consumed) items.push_back({c, false});
+        std::stable_sort(items.begin(), items.end(),
+                         [](const Item &a, const Item &b) {
+                             return tile_sort_value(a.code) <
+                                    tile_sort_value(b.code);
+                         });
+        for (const auto &it : items)
+            gtk_box_pack_start(GTK_BOX(box),
+                               it.called ? sideways(it.code) : upright(it.code),
+                               FALSE, FALSE, 0);
+    } else {
+        int total = f.type == "daiminkan" ? 4 : 3;
+        int called_pos = -1;
+        if (rel == 3) called_pos = 0;
+        else if (rel == 2) called_pos = 1;
+        else if (rel == 1) called_pos = total == 4 ? 3 : 2;
+        bool called_sideways = called_pos >= 0;
+        if (called_pos < 0) called_pos = 0;
+        std::vector<std::string> slots(total, "");
+        if (!f.pai.empty()) slots[called_pos] = f.pai;
+        int idx = 0;
+        for (int i = 0; i < total; i++) {
+            if (i == called_pos) continue;
+            if (idx >= (int)f.consumed.size()) break;
+            slots[i] = f.consumed[idx++];
+        }
+        if (f.type == "kakan") {
+            for (int i = 0; i < 3; i++) {
+                if (i == called_pos) {
+                    GtkWidget *stack = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+                    gtk_widget_set_valign(stack, GTK_ALIGN_END);
+                    std::string extra =
+                        f.consumed.size() > 2
+                            ? f.consumed[2]
+                            : (f.consumed.empty() ? f.pai : f.consumed.back());
+                    gtk_box_pack_start(GTK_BOX(stack), sideways(extra), FALSE,
+                                       FALSE, 0);
+                    if (!slots[i].empty())
+                        gtk_box_pack_start(GTK_BOX(stack), sideways(slots[i]),
+                                           FALSE, FALSE, 0);
+                    gtk_box_pack_start(GTK_BOX(box), stack, FALSE, FALSE, 0);
+                } else if (!slots[i].empty()) {
+                    gtk_box_pack_start(GTK_BOX(box), upright(slots[i]), FALSE,
+                                       FALSE, 0);
+                }
+            }
+        } else {
+            for (int i = 0; i < total; i++) {
+                if (slots[i].empty()) continue;
+                bool side = (i == called_pos) && called_sideways;
+                gtk_box_pack_start(GTK_BOX(box),
+                                   side ? sideways(slots[i]) : upright(slots[i]),
+                                   FALSE, FALSE, 0);
+            }
+        }
     }
     std::string tip = fuuro_type_label(f.type);
     if (rel == 1) tip += " · взято: справа";
@@ -1129,6 +1205,14 @@ GtkWidget *own_meld_widget(const Fuuro &f, int self_id) {
     else if (rel == 3) tip += " · взято: слева";
     gtk_widget_set_tooltip_text(box, tip.c_str());
     return box;
+}
+
+GtkWidget *small_meld_widget(const Fuuro &f, int actor) {
+    return build_meld_group(f, actor, true);
+}
+
+GtkWidget *own_meld_widget(const Fuuro &f, int self_id) {
+    return build_meld_group(f, self_id, false);
 }
 
 std::string dora_from_indicator(const std::string &code) {
@@ -1178,12 +1262,10 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
     gtk_box_pack_start(GTK_BOX(box), nl, FALSE, FALSE, 0);
 
     if (!p.melds.empty()) {
-        GtkWidget *mrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-        gtk_box_pack_start(GTK_BOX(mrow), dim_label("Открытия:"), FALSE, FALSE,
-                           0);
+        GtkWidget *mrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         for (const auto &m : p.melds)
-            gtk_box_pack_start(GTK_BOX(mrow), small_meld_widget(m), FALSE,
-                               FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(mrow), small_meld_widget(m, actor),
+                               FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(box), mrow, FALSE, FALSE, 0);
     }
 
@@ -1417,30 +1499,18 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         own_melds = e.table.players[e.table.player_id].melds;
     if (own_melds.empty() && !e.fuuros.empty()) own_melds = e.fuuros;
 
-    GtkWidget *meld_group = nullptr;
+    GtkWidget *meld_row = nullptr;
     if (!own_melds.empty()) {
-        meld_group = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-        gtk_box_pack_start(GTK_BOX(meld_group), dim_label("Открытия:"), FALSE,
-                           FALSE, 0);
-        GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-        GtkWidget *row = nullptr;
-        int in_row = 0;
+        meld_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         int self_id = e.table.valid ? e.table.player_id : -1;
-        for (const auto &f : own_melds) {
-            if (!row || in_row >= 2) {
-                row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-                gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
-                in_row = 0;
-            }
-            gtk_box_pack_start(GTK_BOX(row), own_meld_widget(f, self_id), FALSE,
-                               FALSE, 0);
-            in_row++;
-        }
-        gtk_box_pack_start(GTK_BOX(meld_group), rows, FALSE, FALSE, 0);
-        gtk_widget_set_margin_start(meld_group, 64);  // промежуток ~2 тайла
+        for (const auto &f : own_melds)
+            gtk_box_pack_start(GTK_BOX(meld_row), own_meld_widget(f, self_id),
+                               FALSE, FALSE, 0);
+        gtk_widget_set_margin_start(meld_row, 64);  // промежуток ~2 тайла
         GtkWidget *top_line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_valign(hand_row, GTK_ALIGN_END);
         gtk_box_pack_start(GTK_BOX(top_line), hand_row, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(top_line), meld_group, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(top_line), meld_row, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(left), top_line, FALSE, FALSE, 0);
     } else {
         gtk_box_pack_start(GTK_BOX(left), hand_row, FALSE, FALSE, 0);
