@@ -261,6 +261,7 @@ private:
     GtkWidget *token_dialog_token_entry_ = nullptr;
     GtkWidget *token_dialog_status_ = nullptr;
     std::string proxy_;
+    std::string browser_path_;
     std::string amae_player_;
     int amae_depth_ = 20;
 

@@ -362,7 +362,8 @@ cd ../tools/mr-import && cargo build --release
 `%USERPROFILE%\mahjong-reviewer\settings.ini`; переопределяется `MR_HOME`).
 В приложении — «Настройки»: пути к ядру/движку, число потоков OpenMP,
 параллельных разборов, ник, прокси. В `[options]` также хранятся `proxy`,
-`amae_player`, `amae_depth`.
+`amae_player`, `amae_depth`, `browser` (браузер для кнопки «Получить токен…»:
+путь к exe или команда из `PATH`; пусто — системный браузер по умолчанию).
 Пути по умолчанию ищутся рядом с exe (`mjai-reviewer`, `third_party/...`),
 а также в исходном дереве проекта.
 

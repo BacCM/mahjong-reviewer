@@ -1108,6 +1108,11 @@ void App::load_settings() {
             proxy_ = trimmed(v);
             g_free(v);
         }
+        v = g_key_file_get_string(kf, "options", "browser", nullptr);
+        if (v) {
+            browser_path_ = trimmed(v);
+            g_free(v);
+        }
         v = g_key_file_get_string(kf, "options", "amae_player", nullptr);
         if (v) {
             amae_player_ = trimmed(v);
@@ -1152,6 +1157,7 @@ void App::save_settings() {
     g_key_file_set_boolean(kf, "options", "large_tiles", large_tiles_);
     g_key_file_set_string(kf, "options", "player_name", player_name_.c_str());
     g_key_file_set_string(kf, "options", "proxy", proxy_.c_str());
+    g_key_file_set_string(kf, "options", "browser", browser_path_.c_str());
     g_key_file_set_string(kf, "options", "amae_player", amae_player_.c_str());
     g_key_file_set_integer(kf, "options", "amae_depth", amae_depth_);
     g_key_file_set_integer(kf, "window", "width", win_width_);
@@ -1172,7 +1178,7 @@ void App::open_settings_dialog() {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "Настройки", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
         "Отмена", GTK_RESPONSE_CANCEL, "Сохранить", GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 820, 360);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 860, 420);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
@@ -1255,6 +1261,24 @@ void App::open_settings_dialog() {
     gtk_widget_set_hexpand(nick, TRUE);
     gtk_grid_attach(GTK_GRID(grid), nick, 1, 4, 2, 1);
 
+    GtkWidget *brl = gtk_label_new("Браузер (amae-koromo):");
+    gtk_label_set_xalign(GTK_LABEL(brl), 0.0);
+    gtk_grid_attach(GTK_GRID(grid), brl, 0, 8, 1, 1);
+    GtkWidget *browser = gtk_entry_new();
+    gtk_entry_set_placeholder_text(
+        GTK_ENTRY(browser),
+        "пусто — по умолчанию; например C:\\Program Files\\Mozilla Firefox\\firefox.exe");
+    gtk_entry_set_text(GTK_ENTRY(browser), browser_path_.c_str());
+    gtk_widget_set_tooltip_text(
+        browser,
+        "Браузер для кнопки «Получить токен…» (путь к exe или команда из PATH)");
+    gtk_widget_set_hexpand(browser, TRUE);
+    gtk_grid_attach(GTK_GRID(grid), browser, 1, 8, 1, 1);
+    GtkWidget *browse_browser = gtk_button_new_with_label("…");
+    g_signal_connect(browse_browser, "clicked", G_CALLBACK(browse_for_entry),
+                     browser);
+    gtk_grid_attach(GTK_GRID(grid), browse_browser, 2, 8, 1, 1);
+
     gtk_widget_show_all(dialog);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         gtk_entry_set_text(GTK_ENTRY(reviewer_entry_),
@@ -1272,6 +1296,7 @@ void App::open_settings_dialog() {
         tile_set_large(large_tiles_);
         player_name_ = trimmed(gtk_entry_get_text(GTK_ENTRY(nick)));
         proxy_ = trimmed(gtk_entry_get_text(GTK_ENTRY(proxy)));
+        browser_path_ = trimmed(gtk_entry_get_text(GTK_ENTRY(browser)));
         select_player_by_name();
         if (has_report_) report_view_->set_report(last_report_);
         save_settings();
@@ -3242,14 +3267,27 @@ void App::request_amae_token() {
             "кнопка Cap — нажмите «Я человек».");
     std::string url = "https://amae-koromo.sapk.ch/player/" + id + "/9";
     GError *err = nullptr;
-    if (!g_app_info_launch_default_for_uri(url.c_str(), nullptr, &err)) {
-        std::string msg = err ? err->message : "";
+    bool launched = false;
+    if (!browser_path_.empty()) {
+        gchar *argv[] = {(gchar *)browser_path_.c_str(), (gchar *)url.c_str(),
+                         nullptr};
+        launched = g_spawn_async(
+            nullptr, argv, nullptr,
+            (GSpawnFlags)(G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                          G_SPAWN_STDERR_TO_DEV_NULL),
+            nullptr, nullptr, nullptr, &err);
+    } else {
+        launched = g_app_info_launch_default_for_uri(url.c_str(), nullptr, &err);
+    }
+    if (!launched) {
+        std::string msg = err ? err->message : "не удалось запустить";
         if (err) g_error_free(err);
+        stop_token_listener();
         if (token_dialog_status_)
             gtk_label_set_text(
                 GTK_LABEL(token_dialog_status_),
                 ("Не удалось открыть браузер (" + msg +
-                 "). Откройте вручную: " + url)
+                 "). Проверьте настройку «Браузер (amae-koromo)».")
                     .c_str());
     }
 }
