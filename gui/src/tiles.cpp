@@ -473,8 +473,25 @@ GdkPixbuf *riichi_stick_pixbuf() {
 
 } // namespace
 
-GtkWidget *riichi_stick_image() {
-    GtkWidget *img = gtk_image_new_from_pixbuf(riichi_stick_pixbuf());
+GtkWidget *riichi_stick_image(int rotation) {
+    rotation = ((rotation % 360) + 360) % 360;
+    GdkPixbuf *pb = riichi_stick_pixbuf();
+    if (rotation != 0) {
+        static GdkPixbuf *vertical = nullptr;
+        static GdkPixbuf *upside_down = nullptr;
+        if (rotation == 90 || rotation == 270) {
+            if (!vertical)
+                vertical = gdk_pixbuf_rotate_simple(
+                    pb, GDK_PIXBUF_ROTATE_CLOCKWISE);
+            pb = vertical;
+        } else if (rotation == 180) {
+            if (!upside_down)
+                upside_down = gdk_pixbuf_rotate_simple(
+                    pb, GDK_PIXBUF_ROTATE_UPSIDEDOWN);
+            pb = upside_down;
+        }
+    }
+    GtkWidget *img = gtk_image_new_from_pixbuf(pb);
     gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
     return img;
 }

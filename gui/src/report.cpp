@@ -1272,12 +1272,6 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
     GtkWidget *nl = gtk_label_new(nullptr);
     gtk_label_set_markup(GTK_LABEL(nl), ls.str().c_str());
     gtk_box_pack_start(GTK_BOX(head), nl, FALSE, FALSE, 0);
-    if (p.riichi) {
-        GtkWidget *stick = riichi_stick_image();
-        gtk_widget_set_valign(stick, GTK_ALIGN_CENTER);
-        gtk_widget_set_tooltip_text(stick, "Риичи");
-        gtk_box_pack_start(GTK_BOX(head), stick, FALSE, FALSE, 0);
-    }
     gtk_box_pack_start(GTK_BOX(box), head, FALSE, FALSE, 0);
 
     if (!p.melds.empty()) {
@@ -1289,73 +1283,110 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
         gtk_box_pack_start(GTK_BOX(box), mrow, FALSE, FALSE, 0);
     }
 
+    GtkWidget *river = nullptr;
     if (p.discards.empty()) {
-        gtk_box_pack_start(GTK_BOX(box), dim_label("Сбросы: —"), FALSE, FALSE, 0);
-        return box;
-    }
-    int n = (int)p.discards.size();
-    const int per_row = 6;
-    int chunks = (n + per_row - 1) / per_row;
-    auto make_discard_tile = [&](int i) -> GtkWidget * {
-        const TableDiscard &d = p.discards[i];
-        bool hl_last = actor == e.last_actor && actor != t.player_id &&
-                       !e.at_opponent_kakan && i + 1 == n && d.pai == e.tile;
-        GtkWidget *tile = tile_image_small_rotated(
-            d.pai, seat_rot, d.riichi || hl_last);
-        if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
-        return tile;
-    };
-
-    if (seat_off == 1 || seat_off == 3) {
-        // Left/right rivers: columns of 6 rotated tiles. The first column is
-        // nearest the table center; later columns move toward the player.
-        // seat_off 1 (right): center is left, player's left-to-right is
-        // bottom-to-top. seat_off 3 (left): center is right, player's
-        // left-to-right is top-to-bottom.
-        GtkWidget *cols = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-        int start_c = seat_off == 1 ? 0 : chunks - 1;
-        int end_c = seat_off == 1 ? chunks : -1;
-        int step = seat_off == 1 ? 1 : -1;
-        for (int c = start_c; c != end_c; c += step) {
-            GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
-            if (seat_off == 1) {
-                for (int i = std::min(n, (c + 1) * per_row) - 1;
-                     i >= c * per_row; --i)
-                    gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i),
-                                       FALSE, FALSE, 0);
-            } else {
-                for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
-                    gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i),
-                                       FALSE, FALSE, 0);
-            }
-            gtk_box_pack_start(GTK_BOX(cols), col, FALSE, FALSE, 0);
-        }
-        gtk_box_pack_start(GTK_BOX(box), cols, FALSE, FALSE, 0);
+        river = dim_label("Сбросы: —");
     } else {
-        // Top/bottom rivers: rows of 6. The first row is nearest the table
-        // center; later rows move toward the player. seat_off 0 (bottom):
-        // center is above, left-to-right is normal. seat_off 2 (top): center
-        // is below, left-to-right is mirrored (right-to-left on screen).
-        GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
-        int start_c = seat_off == 0 ? 0 : chunks - 1;
-        int end_c = seat_off == 0 ? chunks : -1;
-        int step = seat_off == 0 ? 1 : -1;
-        for (int c = start_c; c != end_c; c += step) {
-            GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
-            if (seat_off == 2) {
-                for (int i = std::min(n, (c + 1) * per_row) - 1;
-                     i >= c * per_row; --i)
-                    gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i),
-                                       FALSE, FALSE, 0);
-            } else {
-                for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
-                    gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i),
-                                       FALSE, FALSE, 0);
+        int n = (int)p.discards.size();
+        const int per_row = 6;
+        int chunks = (n + per_row - 1) / per_row;
+        auto make_discard_tile = [&](int i) -> GtkWidget * {
+            const TableDiscard &d = p.discards[i];
+            bool hl_last = actor == e.last_actor && actor != t.player_id &&
+                           !e.at_opponent_kakan && i + 1 == n &&
+                           d.pai == e.tile;
+            GtkWidget *tile = tile_image_small_rotated(
+                d.pai, seat_rot, d.riichi || hl_last);
+            if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
+            return tile;
+        };
+
+        if (seat_off == 1 || seat_off == 3) {
+            // Left/right rivers: columns of 6 rotated tiles. The first column
+            // is nearest the table center; later columns move toward the
+            // player. seat_off 1 (right): center is left, player's
+            // left-to-right is bottom-to-top. seat_off 3 (left): center is
+            // right, player's left-to-right is top-to-bottom.
+            GtkWidget *cols = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+            int start_c = seat_off == 1 ? 0 : chunks - 1;
+            int end_c = seat_off == 1 ? chunks : -1;
+            int step = seat_off == 1 ? 1 : -1;
+            for (int c = start_c; c != end_c; c += step) {
+                GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+                if (seat_off == 1) {
+                    for (int i = std::min(n, (c + 1) * per_row) - 1;
+                         i >= c * per_row; --i)
+                        gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i),
+                                           FALSE, FALSE, 0);
+                } else {
+                    for (int i = c * per_row;
+                         i < n && i < (c + 1) * per_row; i++)
+                        gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i),
+                                           FALSE, FALSE, 0);
+                }
+                gtk_box_pack_start(GTK_BOX(cols), col, FALSE, FALSE, 0);
             }
-            gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
+            river = cols;
+        } else {
+            // Top/bottom rivers: rows of 6. The first row is nearest the
+            // table center; later rows move toward the player. seat_off 0
+            // (bottom): center is above, left-to-right is normal. seat_off 2
+            // (top): center is below, left-to-right is mirrored
+            // (right-to-left on screen).
+            GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+            int start_c = seat_off == 0 ? 0 : chunks - 1;
+            int end_c = seat_off == 0 ? chunks : -1;
+            int step = seat_off == 0 ? 1 : -1;
+            for (int c = start_c; c != end_c; c += step) {
+                GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+                if (seat_off == 2) {
+                    for (int i = std::min(n, (c + 1) * per_row) - 1;
+                         i >= c * per_row; --i)
+                        gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i),
+                                           FALSE, FALSE, 0);
+                } else {
+                    for (int i = c * per_row;
+                         i < n && i < (c + 1) * per_row; i++)
+                        gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i),
+                                           FALSE, FALSE, 0);
+                }
+                gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
+            }
+            river = rows;
         }
-        gtk_box_pack_start(GTK_BOX(box), rows, FALSE, FALSE, 0);
     }
+
+    if (p.riichi) {
+        bool side = seat_off == 1 || seat_off == 3;
+        GtkWidget *stick = riichi_stick_image(side ? 90 : 0);
+        gtk_widget_set_tooltip_text(stick, "Риичи");
+        if (side) {
+            // Vertical stick on the player's outer side of the river.
+            GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+            gtk_widget_set_valign(stick, GTK_ALIGN_CENTER);
+            if (seat_off == 3) {
+                gtk_box_pack_start(GTK_BOX(line), stick, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(line), river, FALSE, FALSE, 0);
+            } else {
+                gtk_box_pack_start(GTK_BOX(line), river, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(line), stick, FALSE, FALSE, 0);
+            }
+            river = line;
+        } else {
+            // Horizontal stick on the player's outer side of the river.
+            GtkWidget *wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+            gtk_widget_set_halign(stick, GTK_ALIGN_CENTER);
+            if (seat_off == 2) {
+                gtk_box_pack_start(GTK_BOX(wrapper), stick, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(wrapper), river, FALSE, FALSE, 0);
+            } else {
+                gtk_box_pack_start(GTK_BOX(wrapper), river, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(wrapper), stick, FALSE, FALSE, 0);
+            }
+            river = wrapper;
+        }
+    }
+    gtk_box_pack_start(GTK_BOX(box), river, FALSE, FALSE, 0);
     return box;
 }
 
