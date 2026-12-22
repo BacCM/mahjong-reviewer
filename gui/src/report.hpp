@@ -118,7 +118,8 @@ private:
     void schedule_scroll_to_card(int ordinal);
     static gboolean on_scroll_timer(gpointer user_data);
     GtkWidget *build_entry_card(const Entry &e) const;
-    GtkWidget *build_board_cell(const Entry &e, int actor, int per_row) const;
+    GtkWidget *build_board_cell(const Entry &e, int actor,
+                                int seat_off) const;
     GtkWidget *build_board_center(const Entry &e) const;
     void update_board();
     void select_entry(int ordinal, bool scroll);

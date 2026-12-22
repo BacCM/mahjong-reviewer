@@ -1100,22 +1100,26 @@ std::string fuuro_type_label(const std::string &type) {
     return type;
 }
 
-GtkWidget *build_meld_group(const Fuuro &f, int actor, bool small) {
+GtkWidget *build_meld_group(const Fuuro &f, int actor, bool small,
+                            int extra_rot = 0) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
     gtk_widget_set_valign(box, GTK_ALIGN_END);
     auto upright = [&](const std::string &code) -> GtkWidget * {
-        GtkWidget *w = small ? tile_image_small(code) : tile_image_medium(code);
+        GtkWidget *w =
+            small ? tile_image_small_rotated(code, extra_rot)
+                  : tile_image_medium_rotated(code, extra_rot);
         gtk_widget_set_valign(w, GTK_ALIGN_END);
         return w;
     };
     auto sideways = [&](const std::string &code) -> GtkWidget * {
-        GtkWidget *w = small ? tile_image_small_rotated(code, 90)
-                             : tile_image_medium_rotated(code, 90);
+        int rot = (90 + extra_rot) % 360;
+        GtkWidget *w = small ? tile_image_small_rotated(code, rot)
+                             : tile_image_medium_rotated(code, rot);
         gtk_widget_set_valign(w, GTK_ALIGN_END);
         return w;
     };
     auto back = [&]() -> GtkWidget * {
-        GtkWidget *w = small ? tile_image_small_back()
+        GtkWidget *w = small ? tile_image_small_back_rotated(extra_rot)
                              : tile_image_medium_back();
         gtk_widget_set_valign(w, GTK_ALIGN_END);
         return w;
@@ -1172,16 +1176,26 @@ GtkWidget *build_meld_group(const Fuuro &f, int actor, bool small) {
         if (f.type == "kakan") {
             for (int i = 0; i < 3; i++) {
                 if (i == called_pos) {
-                    GtkWidget *stack = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+                    bool horizontal = extra_rot == 90 || extra_rot == 270;
+                    GtkWidget *stack = gtk_box_new(
+                        horizontal ? GTK_ORIENTATION_HORIZONTAL
+                                   : GTK_ORIENTATION_VERTICAL,
+                        0);
                     gtk_widget_set_valign(stack, GTK_ALIGN_END);
                     std::string extra =
                         f.consumed.size() > 2
                             ? f.consumed[2]
                             : (f.consumed.empty() ? f.pai : f.consumed.back());
-                    gtk_box_pack_start(GTK_BOX(stack), sideways(extra), FALSE,
-                                       FALSE, 0);
+                    bool extra_first =
+                        extra_rot == 0 || extra_rot == 90;
+                    if (extra_first)
+                        gtk_box_pack_start(GTK_BOX(stack), sideways(extra),
+                                           FALSE, FALSE, 0);
                     if (!slots[i].empty())
                         gtk_box_pack_start(GTK_BOX(stack), sideways(slots[i]),
+                                           FALSE, FALSE, 0);
+                    if (!extra_first)
+                        gtk_box_pack_start(GTK_BOX(stack), sideways(extra),
                                            FALSE, FALSE, 0);
                     gtk_box_pack_start(GTK_BOX(box), stack, FALSE, FALSE, 0);
                 } else if (!slots[i].empty()) {
@@ -1207,12 +1221,12 @@ GtkWidget *build_meld_group(const Fuuro &f, int actor, bool small) {
     return box;
 }
 
-GtkWidget *small_meld_widget(const Fuuro &f, int actor) {
-    return build_meld_group(f, actor, true);
+GtkWidget *small_meld_widget(const Fuuro &f, int actor, int extra_rot = 0) {
+    return build_meld_group(f, actor, true, extra_rot);
 }
 
 GtkWidget *own_meld_widget(const Fuuro &f, int self_id) {
-    return build_meld_group(f, self_id, false);
+    return build_meld_group(f, self_id, false, 0);
 }
 
 std::string dora_from_indicator(const std::string &code) {
@@ -1237,10 +1251,11 @@ std::string dora_from_indicator(const std::string &code) {
 } // namespace
 
 GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
-                                        int per_row) const {
+                                        int seat_off) const {
     const TableState &t = e.table;
     const TablePlayer &p = t.players[actor];
     bool is_self = actor == t.player_id;
+    int seat_rot = seat_off == 1 ? 270 : (seat_off == 2 ? 180 : (seat_off == 3 ? 90 : 0));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
     GtkStyleContext *sc = gtk_widget_get_style_context(box);
     gtk_style_context_add_class(sc, "board-seat");
@@ -1264,8 +1279,9 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
     if (!p.melds.empty()) {
         GtkWidget *mrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         for (const auto &m : p.melds)
-            gtk_box_pack_start(GTK_BOX(mrow), small_meld_widget(m, actor),
-                               FALSE, FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(mrow),
+                               small_meld_widget(m, actor, seat_rot), FALSE,
+                               FALSE, 0);
         gtk_box_pack_start(GTK_BOX(box), mrow, FALSE, FALSE, 0);
     }
 
@@ -1274,18 +1290,46 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
         return box;
     }
     int n = (int)p.discards.size();
-    for (int start = 0; start < n; start += per_row) {
-        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-        for (int i = start; i < n && i < start + per_row; i++) {
-            const TableDiscard &d = p.discards[i];
-            bool hl_last = actor == e.last_actor && actor != t.player_id &&
-                           !e.at_opponent_kakan && i + 1 == n &&
-                           d.pai == e.tile;
-            GtkWidget *tile = tile_image_small(d.pai, d.riichi || hl_last);
-            if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
-            gtk_box_pack_start(GTK_BOX(row), tile, FALSE, FALSE, 0);
+    const int per_row = 6;
+    int chunks = (n + per_row - 1) / per_row;
+    auto make_discard_tile = [&](int i) -> GtkWidget * {
+        const TableDiscard &d = p.discards[i];
+        bool hl_last = actor == e.last_actor && actor != t.player_id &&
+                       !e.at_opponent_kakan && i + 1 == n && d.pai == e.tile;
+        GtkWidget *tile = tile_image_small_rotated(
+            d.pai, seat_rot, d.riichi || hl_last);
+        if (d.tsumogiri) gtk_widget_set_opacity(tile, 0.65);
+        return tile;
+    };
+
+    if (seat_off == 1 || seat_off == 3) {
+        // Left/right rivers: columns of 6 rotated tiles.
+        GtkWidget *cols = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        int start_c = seat_off == 1 ? chunks - 1 : 0;
+        int end_c = seat_off == 1 ? -1 : chunks;
+        int step = seat_off == 1 ? -1 : 1;
+        for (int c = start_c; c != end_c; c += step) {
+            GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+            for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
+                gtk_box_pack_start(GTK_BOX(col), make_discard_tile(i), FALSE,
+                                   FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(cols), col, FALSE, FALSE, 0);
         }
-        gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), cols, FALSE, FALSE, 0);
+    } else {
+        // Top/bottom rivers: rows of 6; first row is nearest the player.
+        GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        int start_c = seat_off == 0 ? chunks - 1 : 0;
+        int end_c = seat_off == 0 ? -1 : chunks;
+        int step = seat_off == 0 ? -1 : 1;
+        for (int c = start_c; c != end_c; c += step) {
+            GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+            for (int i = c * per_row; i < n && i < (c + 1) * per_row; i++)
+                gtk_box_pack_start(GTK_BOX(row), make_discard_tile(i), FALSE,
+                                   FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
+        }
+        gtk_box_pack_start(GTK_BOX(box), rows, FALSE, FALSE, 0);
     }
     return box;
 }
@@ -1371,11 +1415,11 @@ void ReportView::update_board() {
                                 "board-grid");
     gtk_widget_set_halign(grid, GTK_ALIGN_CENTER);
 
-    GtkWidget *top = build_board_cell(e, (pid + 2) % 4, 14);
+    GtkWidget *top = build_board_cell(e, (pid + 2) % 4, 2);
     gtk_widget_set_halign(top, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), top, 0, 0, 3, 1);
 
-    GtkWidget *left = build_board_cell(e, (pid + 3) % 4, 9);
+    GtkWidget *left = build_board_cell(e, (pid + 3) % 4, 3);
     gtk_widget_set_halign(left, GTK_ALIGN_END);
     gtk_widget_set_valign(left, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), left, 0, 1, 1, 1);
@@ -1383,12 +1427,12 @@ void ReportView::update_board() {
     GtkWidget *center = build_board_center(e);
     gtk_grid_attach(GTK_GRID(grid), center, 1, 1, 1, 1);
 
-    GtkWidget *right = build_board_cell(e, (pid + 1) % 4, 9);
+    GtkWidget *right = build_board_cell(e, (pid + 1) % 4, 1);
     gtk_widget_set_halign(right, GTK_ALIGN_START);
     gtk_widget_set_valign(right, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), right, 2, 1, 1, 1);
 
-    GtkWidget *bottom = build_board_cell(e, pid, 14);
+    GtkWidget *bottom = build_board_cell(e, pid, 0);
     gtk_widget_set_halign(bottom, GTK_ALIGN_CENTER);
     gtk_grid_attach(GTK_GRID(grid), bottom, 0, 2, 3, 1);
     gtk_box_pack_start(GTK_BOX(board_content_), grid, FALSE, FALSE, 0);

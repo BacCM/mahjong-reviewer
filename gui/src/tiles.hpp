@@ -31,3 +31,4 @@ GtkWidget *tile_image_small_rotated(const std::string &code, int rotation,
 // Face-down tile backs (medium 32x45 and small 20x28).
 GtkWidget *tile_image_medium_back();
 GtkWidget *tile_image_small_back();
+GtkWidget *tile_image_small_back_rotated(int rotation);

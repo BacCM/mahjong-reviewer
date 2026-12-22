@@ -413,3 +413,21 @@ GtkWidget *tile_image_small_back() {
     gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
     return img;
 }
+
+GtkWidget *tile_image_small_back_rotated(int rotation) {
+    rotation = ((rotation % 360) + 360) % 360;
+    if (rotation == 0) return tile_image_small_back();
+    std::string key = "back#" + std::to_string(rotation);
+    auto &c = small_rotated_cache();
+    auto it = c.find(key);
+    GdkPixbuf *pb = nullptr;
+    if (it != c.end()) {
+        pb = it->second;
+    } else {
+        pb = rotate_pixbuf(back_pixbuf(20, 28), rotation);
+        c[key] = pb;
+    }
+    GtkWidget *img = gtk_image_new_from_pixbuf(pb);
+    gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+    return img;
+}
