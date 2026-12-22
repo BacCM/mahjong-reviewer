@@ -17,6 +17,7 @@ struct Fuuro {
     std::string type;
     std::string pai;
     std::vector<std::string> consumed;
+    int target = -1;
 };
 
 struct Candidate {

@@ -19,3 +19,7 @@ GtkWidget *tile_image_small(const std::string &code, bool highlight = false);
 
 // Medium tile (32x45) for report hands and candidate rows.
 GtkWidget *tile_image_medium(const std::string &code, bool highlight = false);
+
+// Medium tile rotated clockwise by rotation (0/90/180/270 degrees).
+GtkWidget *tile_image_medium_rotated(const std::string &code, int rotation,
+                                     bool highlight = false);
