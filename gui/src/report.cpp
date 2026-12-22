@@ -120,6 +120,33 @@ bool moves_equal(const std::vector<Move> &a, const std::vector<Move> &b) {
     return true;
 }
 
+void compute_entry_ev_loss(Entry &e) {
+    e.has_ev_loss = false;
+    e.ev_loss = 0.0;
+    if (e.actual.empty()) return;
+    const Move &actual = e.actual.front();
+    double best = -1e300;
+    bool has_best = false;
+    for (const auto &c : e.details) {
+        if (!c.has_review) continue;
+        best = std::max(best, c.pt_exp_total);
+        has_best = true;
+    }
+    if (!has_best) return;
+    for (const auto &c : e.details) {
+        if (!c.has_review || c.moves.empty()) continue;
+        if (same_move(c.moves.front(), actual)) {
+            e.ev_loss = std::max(0.0, best - c.pt_exp_total);
+            e.has_ev_loss = true;
+            return;
+        }
+    }
+    if (!e.expected.empty() && same_move(actual, e.expected.front())) {
+        e.ev_loss = 0.0;
+        e.has_ev_loss = true;
+    }
+}
+
 std::string fmt(const char *pattern, double v) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), pattern, v);
@@ -454,6 +481,7 @@ bool load_report(const std::string &path, Report &out, std::string &error) {
                     for (const auto &ej : kj["entries"]) {
                         Entry e;
                         parse_entry(ej, e);
+                        compute_entry_ev_loss(e);
                         k.entries.push_back(std::move(e));
                     }
                 }
@@ -489,12 +517,20 @@ void ReportView::build_shell() {
     gtk_widget_set_margin_end(toolbar, 12);
     gtk_widget_set_margin_bottom(toolbar, 8);
     filter_all_ = gtk_button_new_with_label("Все");
-    filter_errors_ = gtk_button_new_with_label("Ошибки");
+    filter_inaccuracy_ = gtk_button_new_with_label("Неточности+");
+    filter_mistake_ = gtk_button_new_with_label("Ошибки+");
+    filter_blunder_ = gtk_button_new_with_label("Зевки");
     g_signal_connect(filter_all_, "clicked", G_CALLBACK(on_filter_all), this);
-    g_signal_connect(filter_errors_, "clicked", G_CALLBACK(on_filter_errors),
-                     this);
+    g_signal_connect(filter_inaccuracy_, "clicked",
+                     G_CALLBACK(on_filter_inaccuracy), this);
+    g_signal_connect(filter_mistake_, "clicked",
+                     G_CALLBACK(on_filter_mistake), this);
+    g_signal_connect(filter_blunder_, "clicked",
+                     G_CALLBACK(on_filter_blunder), this);
     gtk_box_pack_start(GTK_BOX(toolbar), filter_all_, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), filter_errors_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), filter_inaccuracy_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), filter_mistake_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), filter_blunder_, FALSE, FALSE, 0);
 
     GtkWidget *spacer = gtk_label_new("");
     gtk_box_pack_start(GTK_BOX(toolbar), spacer, TRUE, TRUE, 0);
@@ -573,20 +609,21 @@ void ReportView::set_report(const Report &report) {
     report_ = report;
     current_ = 0;
     error_cursor_ = -1;
-    error_list_.clear();
-    for (size_t ki = 0; ki < report_.kyokus.size(); ki++) {
-        const auto &k = report_.kyokus[ki];
-        for (size_t ei = 0; ei < k.entries.size(); ei++) {
-            if (k.entries[ei].acceptance == "disagree")
-                error_list_.emplace_back((int)ki, (int)ei);
-        }
+    filter_ = ErrorFilter::All;
+    if (scroll_timer_) {
+        g_source_remove(scroll_timer_);
+        scroll_timer_ = 0;
     }
+    pending_scroll_ordinal_ = -1;
+    rebuild_error_list();
+    update_filter_labels();
+    set_filter(ErrorFilter::All);
 
     int total = 0, agree = 0;
     for (const auto &k : report_.kyokus)
         for (const auto &e : k.entries) {
             total++;
-            if (e.acceptance == "agree") agree++;
+            if (entry_severity(e) == 0) agree++;
         }
     if (total == 0) total = report_.total_reviewed;
     double match = total > 0 ? 100.0 * agree / total : 0.0;
@@ -601,11 +638,6 @@ void ReportView::set_report(const Report &report) {
         s << " · время разбора: " << report_.review_time;
     gtk_label_set_markup(GTK_LABEL(summary_), s.str().c_str());
 
-    std::ostringstream el;
-    el << "Ошибки (" << error_list_.size() << ")";
-    gtk_button_set_label(GTK_BUTTON(filter_errors_), el.str().c_str());
-    set_errors_only(false);
-
     rebuild_kyoku_list();
 
     GtkListBoxRow *row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(kyoku_list_), 0);
@@ -614,6 +646,111 @@ void ReportView::set_report(const Report &report) {
     } else {
         show_kyoku(-1);
     }
+}
+
+int ReportView::entry_severity(const Entry &e) const {
+    // 0 = agree, 1 = tolerable, 2 = inaccuracy, 3 = mistake, 4 = blunder
+    if (e.has_ev_loss) {
+        if (e.ev_loss <= 1e-9) return 0;
+        if (e.ev_loss > thr_blunder_) return 4;
+        if (e.ev_loss > thr_mistake_) return 3;
+        if (e.ev_loss > thr_inaccuracy_) return 2;
+        return 1;
+    }
+    if (e.acceptance == "agree") return 0;
+    if (e.acceptance == "tolerable") return 1;
+    return 3;
+}
+
+bool ReportView::passes_filter(int severity) const {
+    switch (filter_) {
+        case ErrorFilter::All: return true;
+        case ErrorFilter::InaccuracyPlus: return severity >= 2;
+        case ErrorFilter::MistakePlus: return severity >= 3;
+        case ErrorFilter::BlunderOnly: return severity >= 4;
+    }
+    return true;
+}
+
+void ReportView::rebuild_error_list() {
+    error_list_.clear();
+    for (size_t ki = 0; ki < report_.kyokus.size(); ki++) {
+        const auto &k = report_.kyokus[ki];
+        for (size_t ei = 0; ei < k.entries.size(); ei++) {
+            int sev = entry_severity(k.entries[ei]);
+            if (sev >= 2 && passes_filter(sev))
+                error_list_.emplace_back((int)ki, (int)ei);
+        }
+    }
+}
+
+void ReportView::update_filter_labels() {
+    int n_inacc = 0, n_mist = 0, n_blunder = 0;
+    for (const auto &k : report_.kyokus)
+        for (const auto &e : k.entries) {
+            int sev = entry_severity(e);
+            if (sev >= 2) n_inacc++;
+            if (sev >= 3) n_mist++;
+            if (sev >= 4) n_blunder++;
+        }
+    if (filter_inaccuracy_)
+        gtk_button_set_label(GTK_BUTTON(filter_inaccuracy_),
+                             ("Неточности+ (" + std::to_string(n_inacc) + ")").c_str());
+    if (filter_mistake_)
+        gtk_button_set_label(GTK_BUTTON(filter_mistake_),
+                             ("Ошибки+ (" + std::to_string(n_mist) + ")").c_str());
+    if (filter_blunder_)
+        gtk_button_set_label(GTK_BUTTON(filter_blunder_),
+                             ("Зевки (" + std::to_string(n_blunder) + ")").c_str());
+}
+
+void ReportView::set_filter(ErrorFilter filter) {
+    filter_ = filter;
+    GtkWidget *buttons[4] = {filter_all_, filter_inaccuracy_, filter_mistake_,
+                             filter_blunder_};
+    for (int i = 0; i < 4; i++) {
+        if (!buttons[i]) continue;
+        GtkStyleContext *sc = gtk_widget_get_style_context(buttons[i]);
+        bool active = ((int)filter == i);
+        if (active) {
+            gtk_style_context_add_class(sc, "filter-active");
+            gtk_style_context_remove_class(sc, "flat");
+        } else {
+            gtk_style_context_add_class(sc, "flat");
+            gtk_style_context_remove_class(sc, "filter-active");
+        }
+    }
+    error_cursor_ = -1;
+    rebuild_error_list();
+    update_filter_labels();
+}
+
+void ReportView::set_error_thresholds(double inaccuracy, double mistake,
+                                      double blunder) {
+    if (inaccuracy < 0) inaccuracy = 0;
+    if (mistake < inaccuracy) mistake = inaccuracy;
+    if (blunder < mistake) blunder = mistake;
+    thr_inaccuracy_ = inaccuracy;
+    thr_mistake_ = mistake;
+    thr_blunder_ = blunder;
+    if (report_.kyokus.empty()) {
+        rebuild_error_list();
+        update_filter_labels();
+        return;
+    }
+    error_cursor_ = -1;
+    rebuild_error_list();
+    update_filter_labels();
+    rebuild_kyoku_list();
+    // Re-select current kyoku without losing the report.
+    GtkListBoxRow *row =
+        gtk_list_box_get_row_at_index(GTK_LIST_BOX(kyoku_list_), current_);
+    if (row) {
+        navigating_ = true;
+        gtk_list_box_select_row(GTK_LIST_BOX(kyoku_list_), row);
+        navigating_ = false;
+    }
+    show_kyoku(current_);
 }
 
 void ReportView::rebuild_kyoku_list() {
@@ -628,10 +765,13 @@ void ReportView::rebuild_kyoku_list() {
         GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
         gtk_container_set_border_width(GTK_CONTAINER(box), 6);
 
-        int agree = 0, bad = 0;
+        int agree = 0, inacc = 0, mist = 0, blunder = 0;
         for (const auto &e : k.entries) {
-            if (e.acceptance == "agree") agree++;
-            else if (e.acceptance == "disagree") bad++;
+            int sev = entry_severity(e);
+            if (sev == 0) agree++;
+            else if (sev == 2) inacc++;
+            else if (sev == 3) mist++;
+            else if (sev == 4) blunder++;
         }
 
         char head[64];
@@ -646,7 +786,9 @@ void ReportView::rebuild_kyoku_list() {
 
         std::ostringstream sub;
         sub << agree << "/" << k.entries.size();
-        if (bad > 0) sub << " · " << bad << " ошиб.";
+        if (inacc > 0) sub << " · неточн. " << inacc;
+        if (mist > 0) sub << " · ошиб. " << mist;
+        if (blunder > 0) sub << " · зевк. " << blunder;
         GtkWidget *sub_label = gtk_label_new(sub.str().c_str());
         gtk_style_context_add_class(gtk_widget_get_style_context(sub_label), "dim");
         gtk_label_set_xalign(GTK_LABEL(sub_label), 0.0);
@@ -686,23 +828,32 @@ void ReportView::show_kyoku(int index, int select_ordinal) {
     current_ = index;
     const Kyoku &k = report_.kyokus[index];
 
-    int agree = 0, tol = 0, bad = 0;
+    int agree = 0, tol = 0, inacc = 0, mist = 0, blunder = 0;
     for (const auto &e : k.entries) {
-        if (e.acceptance == "agree") agree++;
-        else if (e.acceptance == "tolerable") tol++;
-        else bad++;
+        int sev = entry_severity(e);
+        if (sev == 0) agree++;
+        else if (sev == 1) tol++;
+        else if (sev == 2) inacc++;
+        else if (sev == 3) mist++;
+        else if (sev == 4) blunder++;
     }
     std::ostringstream h;
     h << "<b>" << kyoku_label(k.kyoku) << "</b>"
       << " · " << k.entries.size() << " решений"
-      << " · <span foreground='#1e8e3e'>" << agree << " ✓</span>"
-      << " · <span foreground='#c07a00'>" << tol << " ~</span>"
-      << " · <span foreground='#d93025'>" << bad << " ✗</span>";
+      << " · <span foreground='#1e8e3e'>" << agree << " ✓</span>";
+    if (tol > 0)
+        h << " · <span foreground='#6b7280'>" << tol << " допустимо</span>";
+    if (inacc > 0)
+        h << " · <span foreground='#a16207'>" << inacc << " неточн.</span>";
+    if (mist > 0)
+        h << " · <span foreground='#c2410c'>" << mist << " ошиб.</span>";
+    if (blunder > 0)
+        h << " · <span foreground='#b91c1c'>" << blunder << " зевк.</span>";
     gtk_label_set_markup(GTK_LABEL(kyoku_header_), h.str().c_str());
 
     int shown = 0;
     for (const auto &e : k.entries) {
-        if (errors_only_ && e.acceptance != "disagree") continue;
+        if (!passes_filter(entry_severity(e))) continue;
         GtkWidget *card = build_entry_card(e);
         int ordinal = shown;
         GtkWidget *wrap = gtk_event_box_new();
@@ -719,7 +870,9 @@ void ReportView::show_kyoku(int index, int select_ordinal) {
     }
     if (shown == 0) {
         GtkWidget *l = gtk_label_new(
-            errors_only_ ? "В этой раздаче ошибок нет." : "Решений нет.");
+            filter_ == ErrorFilter::All
+                ? "Решений нет."
+                : "В этой раздаче нет ходов выбранной категории.");
         gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim");
         gtk_widget_set_margin_start(l, 12);
         gtk_box_pack_start(GTK_BOX(entries_box_), l, FALSE, FALSE, 0);
@@ -732,42 +885,26 @@ void ReportView::show_kyoku(int index, int select_ordinal) {
     }
     refresh_card_selection();
     update_board();
-    if (select_ordinal >= 0) scroll_to_card(select_ordinal);
-}
-
-void ReportView::set_errors_only(bool errors_only) {
-    errors_only_ = errors_only;
-    GtkStyleContext *a = gtk_widget_get_style_context(filter_all_);
-    GtkStyleContext *e = gtk_widget_get_style_context(filter_errors_);
-    if (errors_only) {
-        gtk_style_context_add_class(a, "flat");
-        gtk_style_context_remove_class(a, "filter-active");
-        gtk_style_context_add_class(e, "filter-active");
-        gtk_style_context_remove_class(e, "flat");
-    } else {
-        gtk_style_context_add_class(a, "filter-active");
-        gtk_style_context_remove_class(a, "flat");
-        gtk_style_context_add_class(e, "flat");
-        gtk_style_context_remove_class(e, "filter-active");
-    }
+    if (select_ordinal >= 0) schedule_scroll_to_card(select_ordinal);
 }
 
 int ReportView::error_ordinal_in_kyoku(int kyoku_index, int entry_index) const {
     int ordinal = 0;
     const Kyoku &k = report_.kyokus[kyoku_index];
     for (int i = 0; i < entry_index && i < (int)k.entries.size(); i++)
-        if (k.entries[i].acceptance == "disagree") ordinal++;
+        if (passes_filter(entry_severity(k.entries[i]))) ordinal++;
     return ordinal;
 }
 
 void ReportView::scroll_to_card(int ordinal) {
     if (ordinal < 0 || ordinal >= (int)entry_widgets_.size()) return;
     GtkWidget *w = entry_widgets_[ordinal];
+    if (!gtk_widget_get_realized(w)) return;
     int x = 0, y = 0;
     if (gtk_widget_translate_coordinates(w, entries_box_, 0, 0, &x, &y)) {
         GtkAdjustment *adj =
             gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(entries_scroll_));
-        double target = y - 10;
+        double target = y - 6;
         double maxv = gtk_adjustment_get_upper(adj) -
                       gtk_adjustment_get_page_size(adj);
         if (target < 0) target = 0;
@@ -776,9 +913,26 @@ void ReportView::scroll_to_card(int ordinal) {
     }
 }
 
+void ReportView::schedule_scroll_to_card(int ordinal) {
+    pending_scroll_ordinal_ = ordinal;
+    if (scroll_timer_) g_source_remove(scroll_timer_);
+    scroll_timer_ = g_timeout_add(
+        25,
+        [](gpointer p) -> gboolean {
+            ReportView *self = static_cast<ReportView *>(p);
+            self->scroll_timer_ = 0;
+            int ord = self->pending_scroll_ordinal_;
+            self->pending_scroll_ordinal_ = -1;
+            self->scroll_to_card(ord);
+            return G_SOURCE_REMOVE;
+        },
+        this);
+}
+
 void ReportView::navigate_error(int direction) {
+    if (filter_ == ErrorFilter::All) set_filter(ErrorFilter::InaccuracyPlus);
+    rebuild_error_list();
     if (error_list_.empty()) return;
-    if (!errors_only_) set_errors_only(true);
 
     if (error_cursor_ < 0) {
         error_cursor_ = 0;
@@ -837,13 +991,25 @@ void ReportView::prev_kyoku() {
 
 void ReportView::on_filter_all(GtkButton *, gpointer user_data) {
     ReportView *self = static_cast<ReportView *>(user_data);
-    self->set_errors_only(false);
+    self->set_filter(ErrorFilter::All);
     self->show_kyoku(self->current_);
 }
 
-void ReportView::on_filter_errors(GtkButton *, gpointer user_data) {
+void ReportView::on_filter_inaccuracy(GtkButton *, gpointer user_data) {
     ReportView *self = static_cast<ReportView *>(user_data);
-    self->set_errors_only(true);
+    self->set_filter(ErrorFilter::InaccuracyPlus);
+    self->show_kyoku(self->current_);
+}
+
+void ReportView::on_filter_mistake(GtkButton *, gpointer user_data) {
+    ReportView *self = static_cast<ReportView *>(user_data);
+    self->set_filter(ErrorFilter::MistakePlus);
+    self->show_kyoku(self->current_);
+}
+
+void ReportView::on_filter_blunder(GtkButton *, gpointer user_data) {
+    ReportView *self = static_cast<ReportView *>(user_data);
+    self->set_filter(ErrorFilter::BlunderOnly);
     self->show_kyoku(self->current_);
 }
 
@@ -885,7 +1051,7 @@ void ReportView::select_entry(int ordinal, bool scroll) {
     selected_ordinal_ = ordinal;
     refresh_card_selection();
     update_board();
-    if (scroll) scroll_to_card(ordinal);
+    if (scroll) schedule_scroll_to_card(ordinal);
 }
 
 void ReportView::refresh_card_selection() {
@@ -1156,10 +1322,24 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
 
     // Header
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *badge = gtk_label_new(acceptance_text(e.acceptance).c_str());
+    int sev = entry_severity(e);
+    static const char *sev_text[] = {"совпадает", "допустимо", "неточность",
+                                     "ошибка", "зевок"};
+    static const char *sev_class[] = {"badge-agree", "badge-tolerable",
+                                      "badge-inaccuracy", "badge-mistake",
+                                      "badge-blunder"};
+    GtkWidget *badge = gtk_label_new(sev_text[sev]);
     GtkStyleContext *bc = gtk_widget_get_style_context(badge);
     gtk_style_context_add_class(bc, "badge");
-    gtk_style_context_add_class(bc, acceptance_class(e.acceptance).c_str());
+    gtk_style_context_add_class(bc, sev_class[sev]);
+    if (e.has_ev_loss) {
+        char tip[128];
+        std::snprintf(tip, sizeof(tip),
+                      "ΔEV = %.2f\nПороги: неточность > %.2f, ошибка > %.2f, "
+                      "зевок > %.2f",
+                      e.ev_loss, thr_inaccuracy_, thr_mistake_, thr_blunder_);
+        gtk_widget_set_tooltip_text(badge, tip);
+    }
     gtk_box_pack_start(GTK_BOX(header), badge, FALSE, FALSE, 0);
 
     std::ostringstream title;
@@ -1264,7 +1444,7 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         if (!e.details[i].moves.empty()) valid.push_back(i);
 
     std::vector<bool> shown(e.details.size(), false);
-    int top = std::min<int>(6, (int)valid.size());
+    int top = std::min<int>(4, (int)valid.size());
     for (int i = 0; i < top; i++) {
         int idx = valid[i];
         gtk_box_pack_start(GTK_BOX(right),
@@ -1274,7 +1454,7 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         shown[idx] = true;
     }
 
-    // Keep the actual move visible even if it is outside the top 6.
+    // Keep the actual move visible even if it is outside the top 4.
     if (!actual_move.type.empty()) {
         for (int idx : valid) {
             if (shown[idx]) continue;

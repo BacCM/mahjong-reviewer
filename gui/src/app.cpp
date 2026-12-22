@@ -234,7 +234,10 @@ window { background-color: #f4f3ef; }
 .card-selected { border-color: #2f6fd0; border-width: 2px; background-color: #fffdf5; }
 .badge { border-radius: 10px; padding: 2px 10px; font-weight: bold; }
 .badge-agree { background-color: #1e8e3e; color: #ffffff; }
-.badge-tolerable { background-color: #f9ab00; color: #000000; }
+.badge-tolerable { background-color: #6b7280; color: #ffffff; }
+.badge-inaccuracy { background-color: #f2c94c; color: #2b2100; }
+.badge-mistake { background-color: #e8710a; color: #ffffff; }
+.badge-blunder { background-color: #b31414; color: #ffffff; }
 .badge-disagree { background-color: #d93025; color: #ffffff; }
 .dim { color: #6b665b; }
 .best { font-weight: bold; }
@@ -539,6 +542,9 @@ App::App() {
     tile_set_large(large_tiles_);
     show_start();
     start_token_listener();
+    if (report_view_)
+        report_view_->set_error_thresholds(err_inaccuracy_, err_mistake_,
+                                           err_blunder_);
 }
 
 App::~App() {
@@ -1130,6 +1136,14 @@ void App::load_settings() {
         }
         gint ad = g_key_file_get_integer(kf, "options", "amae_depth", nullptr);
         if (ad > 0) amae_depth_ = ad;
+        double t1 = g_key_file_get_double(kf, "options", "error_inaccuracy", nullptr);
+        double t2 = g_key_file_get_double(kf, "options", "error_mistake", nullptr);
+        double t3 = g_key_file_get_double(kf, "options", "error_blunder", nullptr);
+        if (t1 > 0) err_inaccuracy_ = t1;
+        if (t2 > 0) err_mistake_ = t2;
+        if (t3 > 0) err_blunder_ = t3;
+        if (err_mistake_ < err_inaccuracy_) err_mistake_ = err_inaccuracy_;
+        if (err_blunder_ < err_mistake_) err_blunder_ = err_mistake_;
         win_width_ = g_key_file_get_integer(kf, "window", "width", nullptr);
         win_height_ = g_key_file_get_integer(kf, "window", "height", nullptr);
         if (win_width_ < 600) win_width_ = 1180;
@@ -1170,6 +1184,9 @@ void App::save_settings() {
     g_key_file_set_string(kf, "options", "browser", browser_path_.c_str());
     g_key_file_set_string(kf, "options", "amae_player", amae_player_.c_str());
     g_key_file_set_integer(kf, "options", "amae_depth", amae_depth_);
+    g_key_file_set_double(kf, "options", "error_inaccuracy", err_inaccuracy_);
+    g_key_file_set_double(kf, "options", "error_mistake", err_mistake_);
+    g_key_file_set_double(kf, "options", "error_blunder", err_blunder_);
     g_key_file_set_integer(kf, "window", "width", win_width_);
     g_key_file_set_integer(kf, "window", "height", win_height_);
     for (size_t i = 0; i < recent_.size() && i < 8; i++) {
@@ -1188,7 +1205,7 @@ void App::open_settings_dialog() {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "Настройки", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
         "Отмена", GTK_RESPONSE_CANCEL, "Сохранить", GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 860, 420);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 860, 540);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
@@ -1289,6 +1306,28 @@ void App::open_settings_dialog() {
                      browser);
     gtk_grid_attach(GTK_GRID(grid), browse_browser, 2, 8, 1, 1);
 
+    auto add_threshold_row = [&](int row, const char *text, double value,
+                                 const char *tip) {
+        GtkWidget *l = gtk_label_new(text);
+        gtk_label_set_xalign(GTK_LABEL(l), 0.0);
+        gtk_grid_attach(GTK_GRID(grid), l, 0, row, 1, 1);
+        GtkWidget *spin = gtk_spin_button_new_with_range(0.0, 99.99, 0.05);
+        gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), 2);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
+        gtk_widget_set_tooltip_text(spin, tip);
+        gtk_grid_attach(GTK_GRID(grid), spin, 1, row, 1, 1);
+        return spin;
+    };
+    GtkWidget *inacc_spin = add_threshold_row(
+        9, "Неточность от ΔEV:", err_inaccuracy_,
+        "Потеря EV выше порога считается неточностью");
+    GtkWidget *mist_spin = add_threshold_row(
+        10, "Ошибка от ΔEV:", err_mistake_,
+        "Потеря EV выше порога считается ошибкой");
+    GtkWidget *blunder_spin = add_threshold_row(
+        11, "Зевок от ΔEV:", err_blunder_,
+        "Потеря EV выше порога считается зевком");
+
     gtk_widget_show_all(dialog);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         gtk_entry_set_text(GTK_ENTRY(reviewer_entry_),
@@ -1307,7 +1346,19 @@ void App::open_settings_dialog() {
         player_name_ = trimmed(gtk_entry_get_text(GTK_ENTRY(nick)));
         proxy_ = trimmed(gtk_entry_get_text(GTK_ENTRY(proxy)));
         browser_path_ = trimmed(gtk_entry_get_text(GTK_ENTRY(browser)));
+        double t1 = gtk_spin_button_get_value(GTK_SPIN_BUTTON(inacc_spin));
+        double t2 = gtk_spin_button_get_value(GTK_SPIN_BUTTON(mist_spin));
+        double t3 = gtk_spin_button_get_value(GTK_SPIN_BUTTON(blunder_spin));
+        if (t1 < 0) t1 = 0;
+        if (t2 < t1) t2 = t1;
+        if (t3 < t2) t3 = t2;
+        err_inaccuracy_ = t1;
+        err_mistake_ = t2;
+        err_blunder_ = t3;
         select_player_by_name();
+        if (report_view_)
+            report_view_->set_error_thresholds(err_inaccuracy_, err_mistake_,
+                                               err_blunder_);
         if (has_report_) report_view_->set_report(last_report_);
         save_settings();
     }
@@ -2054,6 +2105,18 @@ void App::load_library() {
         return;
     }
     std::vector<std::string> args = {cli, "library", "--json"};
+    {
+        char b1[32], b2[32], b3[32];
+        std::snprintf(b1, sizeof(b1), "%.3f", err_inaccuracy_);
+        std::snprintf(b2, sizeof(b2), "%.3f", err_mistake_);
+        std::snprintf(b3, sizeof(b3), "%.3f", err_blunder_);
+        args.push_back("--inaccuracy-threshold");
+        args.push_back(b1);
+        args.push_back("--mistake-threshold");
+        args.push_back(b2);
+        args.push_back("--blunder-threshold");
+        args.push_back(b3);
+    }
     std::string out, err;
     if (!run_capture(args, out, err)) {
         gtk_label_set_text(GTK_LABEL(library_summary_),
@@ -2223,6 +2286,18 @@ void App::load_stats() {    std::string cli = default_mr_batch();
     if (!player_name_.empty()) {
         args.push_back("--name");
         args.push_back(player_name_);
+    }
+    {
+        char b1[32], b2[32], b3[32];
+        std::snprintf(b1, sizeof(b1), "%.3f", err_inaccuracy_);
+        std::snprintf(b2, sizeof(b2), "%.3f", err_mistake_);
+        std::snprintf(b3, sizeof(b3), "%.3f", err_blunder_);
+        args.push_back("--inaccuracy-threshold");
+        args.push_back(b1);
+        args.push_back("--mistake-threshold");
+        args.push_back(b2);
+        args.push_back("--blunder-threshold");
+        args.push_back(b3);
     }
     std::string out, err;
     if (!run_capture(args, out, err)) {

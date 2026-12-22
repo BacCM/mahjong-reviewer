@@ -1615,10 +1615,76 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ErrorThresholds {
+    inaccuracy: f64,
+    mistake: f64,
+    blunder: f64,
+}
+
+impl Default for ErrorThresholds {
+    fn default() -> Self {
+        Self { inaccuracy: 0.2, mistake: 1.0, blunder: 3.0 }
+    }
+}
+
+impl ErrorThresholds {
+    fn normalized(mut self) -> Self {
+        if self.inaccuracy < 0.0 { self.inaccuracy = 0.0; }
+        if self.mistake < self.inaccuracy { self.mistake = self.inaccuracy; }
+        if self.blunder < self.mistake { self.blunder = self.mistake; }
+        self
+    }
+}
+
+fn game_error_counts(v: &Value, t: ErrorThresholds) -> (i64, i64, i64, i64) {
+    // Returns (all errors, inaccuracies, mistakes, blunders).
+    if let Some(arr) = v.get("decisions").and_then(|d| d.as_array()) {
+        let mut inacc = 0i64;
+        let mut mist = 0i64;
+        let mut blunder = 0i64;
+        for d in arr {
+            if let Some(loss) = d.get("ev_loss").and_then(|x| x.as_f64()) {
+                if loss > t.blunder {
+                    blunder += 1;
+                } else if loss > t.mistake {
+                    mist += 1;
+                } else if loss > t.inaccuracy {
+                    inacc += 1;
+                }
+            } else if d.get("acceptance").and_then(|a| a.as_str()) == Some("disagree") {
+                mist += 1;
+            }
+        }
+        (inacc + mist + blunder, inacc, mist, blunder)
+    } else {
+        let d = v["summary"]["disagree"].as_i64().unwrap_or(0);
+        (d, 0, 0, 0)
+    }
+}
+
+fn game_kyoku_errors(v: &Value, t: ErrorThresholds) -> Option<std::collections::HashMap<i64, i64>> {
+    let arr = v.get("decisions").and_then(|d| d.as_array())?;
+    let mut map = std::collections::HashMap::new();
+    for d in arr {
+        let is_err = if let Some(loss) = d.get("ev_loss").and_then(|x| x.as_f64()) {
+            loss > t.inaccuracy
+        } else {
+            d.get("acceptance").and_then(|a| a.as_str()) == Some("disagree")
+        };
+        if is_err {
+            let k = d["kyoku"].as_i64().unwrap_or(0);
+            *map.entry(k).or_insert(0) += 1;
+        }
+    }
+    Some(map)
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut lib_arg = None;
     let mut json_mode = false;
     let mut nick = String::new();
+    let mut thresholds = ErrorThresholds::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1630,6 +1696,18 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                 nick = args[i + 1].clone();
                 i += 2;
             }
+            "--inaccuracy-threshold" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse() { thresholds.inaccuracy = v; }
+                i += 2;
+            }
+            "--mistake-threshold" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse() { thresholds.mistake = v; }
+                i += 2;
+            }
+            "--blunder-threshold" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse() { thresholds.blunder = v; }
+                i += 2;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -1637,6 +1715,7 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             _ => i += 1,
         }
     }
+    thresholds = thresholds.normalized();
     let lib = library_dir(lib_arg.as_deref());
     let dir = lib.join("games");
     let logs_dir = lib.join("logs");
@@ -1667,21 +1746,29 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut rating_sum = 0.0;
     let mut ev_loss = 0.0;
     let mut by_kyoku: BTreeMap<i64, (i64, i64, i64, f64)> = BTreeMap::new();
+    let mut game_errors: Vec<i64> = Vec::with_capacity(games.len());
     for g in &games {
         total_games += 1;
         let s = &g["summary"];
+        let (errs, _, _, _) = game_error_counts(g, thresholds);
+        game_errors.push(errs);
         total_decisions += s["total"].as_i64().unwrap_or(0);
         agree += s["agree"].as_i64().unwrap_or(0);
-        disagree += s["disagree"].as_i64().unwrap_or(0);
+        disagree += errs;
         rating_sum += s["rating"].as_f64().unwrap_or(0.0);
         ev_loss += s["ev_loss_total"].as_f64().unwrap_or(0.0);
+        let kyoku_errs = game_kyoku_errors(g, thresholds);
         if let Some(arr) = g.get("by_kyoku").and_then(|v| v.as_array()) {
             for k in arr {
                 let key = k["kyoku"].as_i64().unwrap_or(0);
                 let e = by_kyoku.entry(key).or_insert((0, 0, 0, 0.0));
                 e.0 += k["entries"].as_i64().unwrap_or(0);
                 e.1 += k["agree"].as_i64().unwrap_or(0);
-                e.2 += k["disagree"].as_i64().unwrap_or(0);
+                let d = match &kyoku_errs {
+                    Some(m) => *m.get(&key).unwrap_or(&0),
+                    None => k["disagree"].as_i64().unwrap_or(0),
+                };
+                e.2 += d;
                 e.3 += k["ev_loss"].as_f64().unwrap_or(0.0);
             }
         }
@@ -1702,8 +1789,13 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     if json_mode {
         let light: Vec<Value> = games
             .iter()
-            .map(|g| {
+            .enumerate()
+            .map(|(idx, g)| {
                 let place = game_place(g, &logs_dir);
+                let mut sm = g.get("summary").cloned().unwrap_or(Value::Null);
+                if sm.is_object() {
+                    sm["disagree"] = json!(game_errors[idx]);
+                }
                 json!({
                     "cache_key": g.get("cache_key"),
                     "played_at": g.get("played_at"),
@@ -1711,7 +1803,7 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                     "player": g.get("player"),
                     "place": place,
                     "partial": g.get("partial"),
-                    "summary": g.get("summary"),
+                    "summary": sm,
                     "source": g.get("source"),
                     "by_kyoku": g.get("by_kyoku"),
                 })
@@ -1752,11 +1844,24 @@ fn log_source_kind(name: &str) -> &'static str {
 fn cmd_library(args: &[String]) -> Result<(), String> {
     let mut lib_arg = None;
     let mut json_mode = false;
+    let mut thresholds = ErrorThresholds::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--library" if i + 1 < args.len() => {
                 lib_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--inaccuracy-threshold" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse() { thresholds.inaccuracy = v; }
+                i += 2;
+            }
+            "--mistake-threshold" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse() { thresholds.mistake = v; }
+                i += 2;
+            }
+            "--blunder-threshold" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse() { thresholds.blunder = v; }
                 i += 2;
             }
             "--json" => {
@@ -1766,6 +1871,7 @@ fn cmd_library(args: &[String]) -> Result<(), String> {
             _ => i += 1,
         }
     }
+    thresholds = thresholds.normalized();
     let lib = library_dir(lib_arg.as_deref());
     let games_dir = lib.join("games");
     let reports_dir = lib.join("reports");
@@ -1813,6 +1919,11 @@ fn cmd_library(args: &[String]) -> Result<(), String> {
             if is_partial {
                 partial += 1;
             }
+            let (errs, _, _, _) = game_error_counts(&v, thresholds);
+            let mut sm = v.get("summary").cloned().unwrap_or(Value::Null);
+            if sm.is_object() {
+                sm["disagree"] = json!(errs);
+            }
             entries.push(json!({
                 "kind": "game",
                 "cache_key": key,
@@ -1820,7 +1931,7 @@ fn cmd_library(args: &[String]) -> Result<(), String> {
                 "rule": v.get("rule").cloned().unwrap_or(json!("")),
                 "player": v.get("player").cloned().unwrap_or(Value::Null),
                 "place": place,
-                "summary": v.get("summary").cloned().unwrap_or(Value::Null),
+                "summary": sm,
                 "partial": is_partial,
                 "kyokus": v.get("kyokus").and_then(|k| k.as_array()).map(|a| a.len()).unwrap_or(0),
                 "source": {

@@ -274,6 +274,9 @@ private:
     std::string browser_path_;
     std::string amae_player_;
     int amae_depth_ = 20;
+    double err_inaccuracy_ = 0.2;
+    double err_mistake_ = 1.0;
+    double err_blunder_ = 3.0;
 
     ReportView *report_view_ = nullptr;
     Report last_report_;

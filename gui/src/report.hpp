@@ -65,6 +65,8 @@ struct Entry {
     std::vector<Move> actual;
     std::vector<Candidate> details;
     std::string acceptance;
+    double ev_loss = 0.0;
+    bool has_ev_loss = false;
     TableState table;
 };
 
@@ -100,13 +102,20 @@ public:
     void prev_error();
     void next_kyoku();
     void prev_kyoku();
-    void set_errors_only(bool errors_only);
-    bool errors_only() const { return errors_only_; }
+    void set_error_thresholds(double inaccuracy, double mistake, double blunder);
 
 private:
+    enum class ErrorFilter { All, InaccuracyPlus, MistakePlus, BlunderOnly };
     void build_shell();
     void rebuild_kyoku_list();
     void show_kyoku(int index, int select_ordinal = -1);
+    int entry_severity(const Entry &e) const;
+    bool passes_filter(int severity) const;
+    void rebuild_error_list();
+    void update_filter_labels();
+    void set_filter(ErrorFilter filter);
+    void schedule_scroll_to_card(int ordinal);
+    static gboolean on_scroll_timer(gpointer user_data);
     GtkWidget *build_entry_card(const Entry &e) const;
     GtkWidget *build_board_cell(const Entry &e, int actor, int per_row) const;
     GtkWidget *build_board_center(const Entry &e) const;
@@ -122,7 +131,9 @@ private:
     static void on_kyoku_selected(GtkListBox *box, GtkListBoxRow *row,
                                   gpointer user_data);
     static void on_filter_all(GtkButton *b, gpointer user_data);
-    static void on_filter_errors(GtkButton *b, gpointer user_data);
+    static void on_filter_inaccuracy(GtkButton *b, gpointer user_data);
+    static void on_filter_mistake(GtkButton *b, gpointer user_data);
+    static void on_filter_blunder(GtkButton *b, gpointer user_data);
     static void on_toggle_table(GtkToggleButton *b, gpointer user_data);
     static void on_board_prev(GtkButton *b, gpointer user_data);
     static void on_board_next(GtkButton *b, gpointer user_data);
@@ -143,15 +154,22 @@ private:
     GtkWidget *board_prev_ = nullptr;
     GtkWidget *board_next_ = nullptr;
     GtkWidget *filter_all_ = nullptr;
-    GtkWidget *filter_errors_ = nullptr;
+    GtkWidget *filter_inaccuracy_ = nullptr;
+    GtkWidget *filter_mistake_ = nullptr;
+    GtkWidget *filter_blunder_ = nullptr;
     GtkWidget *table_toggle_ = nullptr;
     bool show_table_ = true;
     Report report_;
     int current_ = 0;
-    bool errors_only_ = false;
+    ErrorFilter filter_ = ErrorFilter::All;
+    double thr_inaccuracy_ = 0.2;
+    double thr_mistake_ = 1.0;
+    double thr_blunder_ = 3.0;
     bool navigating_ = false;
     int error_cursor_ = -1;
     std::vector<std::pair<int, int>> error_list_;
+    guint scroll_timer_ = 0;
+    int pending_scroll_ordinal_ = -1;
     std::vector<GtkWidget *> entry_widgets_;
     std::vector<const Entry *> visible_entries_;
     int selected_ordinal_ = -1;

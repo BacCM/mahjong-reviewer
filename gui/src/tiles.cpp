@@ -164,6 +164,27 @@ GdkPixbuf *load_asset(const std::string &code, bool highlight) {
     return out ? out : nullptr;
 }
 
+GdkPixbuf *scale_with_border(GdkPixbuf *src, int w, int h, bool highlight) {
+    if (!src) return nullptr;
+    GdkPixbuf *scaled = gdk_pixbuf_scale_simple(src, w, h, GDK_INTERP_BILINEAR);
+    if (!scaled) return nullptr;
+    if (highlight) return scaled;
+    cairo_surface_t *surface =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(surface);
+    gdk_cairo_set_source_pixbuf(cr, scaled, 0, 0);
+    cairo_paint(cr);
+    rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 4.0);
+    cairo_set_source_rgba(cr, 0.38, 0.34, 0.29, 0.65);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    cairo_destroy(cr);
+    GdkPixbuf *out = gdk_pixbuf_get_from_surface(surface, 0, 0, w, h);
+    cairo_surface_destroy(surface);
+    g_object_unref(scaled);
+    return out;
+}
+
 std::unordered_map<std::string, GdkPixbuf *> &cache() {
     static std::unordered_map<std::string, GdkPixbuf *> c;
     return c;
@@ -243,8 +264,7 @@ GtkWidget *tile_image_small(const std::string &code, bool highlight) {
         pb = it->second;
     } else {
         GdkPixbuf *src = tile_pixbuf(code, highlight);
-        pb = src ? gdk_pixbuf_scale_simple(src, 20, 28, GDK_INTERP_BILINEAR)
-                 : nullptr;
+        pb = scale_with_border(src, 20, 28, highlight);
         c[key] = pb;
     }
     GtkWidget *img = gtk_image_new_from_pixbuf(pb);
@@ -263,8 +283,7 @@ GtkWidget *tile_image_medium(const std::string &code, bool highlight) {
         pb = it->second;
     } else {
         GdkPixbuf *src = tile_pixbuf(code, highlight);
-        pb = src ? gdk_pixbuf_scale_simple(src, 32, 45, GDK_INTERP_BILINEAR)
-                 : nullptr;
+        pb = scale_with_border(src, 32, 45, highlight);
         c[key] = pb;
     }
     GtkWidget *img = gtk_image_new_from_pixbuf(pb);
