@@ -475,20 +475,58 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let lib = library_arg.map(PathBuf::from).unwrap_or_else(default_library);
+    let logs_dir = lib.join("logs");
     let mut uuids = collect_inputs(&inputs)?;
     if let Some(pid) = &amae_player {
         let amae_token = read_amae_token(amae_token_arg.as_deref());
-        let from_amae = amae_player_uuids(pid.trim(), &amae_token, count.max(1))?;
-        if json_mode {
-            emit_json(json!({"event":"amae","player": pid, "games": from_amae.len()}));
-        } else {
-            eprintln!("amae-koromo: найдено игр — {}", from_amae.len());
-        }
-        for u in from_amae {
-            let u = u.to_lowercase();
-            if !uuids.iter().any(|x| x == &u) {
-                uuids.push(u);
+        match amae_player_uuids(pid.trim(), &amae_token, count.max(1)) {
+            Ok(from_amae) => {
+                if json_mode {
+                    emit_json(json!({"event":"amae","player": pid, "games": from_amae.len()}));
+                } else {
+                    eprintln!("amae-koromo: найдено игр — {}", from_amae.len());
+                }
+                for u in from_amae {
+                    let u = u.to_lowercase();
+                    if !uuids.iter().any(|x| x == &u) {
+                        uuids.push(u);
+                    }
+                }
             }
+            Err(e) if e.contains("429") || e.contains("CAP-токен") => {
+                let explicit = !uuids.is_empty();
+                let mut msg = String::new();
+                if !explicit {
+                    let fallback_path = home_root().join("downloads").join("links.txt");
+                    if let Ok(text) = fs::read_to_string(&fallback_path) {
+                        for line in text.lines() {
+                            if let Some(u) = extract_uuid(line) {
+                                if !uuids.iter().any(|x| x == &u) {
+                                    uuids.push(u);
+                                }
+                            }
+                        }
+                        if !uuids.is_empty() {
+                            msg = format!(
+                                "amae-koromo требует CAP-токен (HTTP 429); использован {} ({} ссылок)",
+                                fallback_path.display(),
+                                uuids.len()
+                            );
+                        }
+                    }
+                } else {
+                    msg = format!(
+                        "amae-koromo требует CAP-токен (HTTP 429); используются указанные ссылки ({})",
+                        uuids.len()
+                    );
+                }
+                if msg.is_empty() {
+                    return Err(e);
+                }
+                log_stage("amae", &msg);
+            }
+            Err(e) => return Err(e),
         }
     }
     if uuids.is_empty() {
@@ -496,8 +534,6 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
             "укажите ссылку/UUID реплея, файл со ссылками или --amae-player".into(),
         );
     }
-    let lib = library_arg.map(PathBuf::from).unwrap_or_else(default_library);
-    let logs_dir = lib.join("logs");
     fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
 
     if json_mode {

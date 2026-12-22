@@ -8,7 +8,8 @@
 // @match        https://ikeda.sapk.ch/*
 // @match        https://momoko.sapk.ch/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // ==/UserScript==
 
 (function () {
@@ -18,6 +19,106 @@
 
   const STORAGE_KEY = 'mr_amae_uuids_v1';
   const UUID_RE = /^[0-9]{6}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const TOKEN_URL = 'http://127.0.0.1:47653/amae-token';
+
+  let lastToken = '';
+  let tokenSent = false;
+
+  function normalizeBearer(value) {
+    if (typeof value !== 'string') return '';
+    let v = value.trim();
+    if (!v) return '';
+    if (/^bearer\s+/i.test(v)) v = v.replace(/^bearer\s+/i, '').trim();
+    if (v.length < 16) return '';
+    return v;
+  }
+
+  function sendTokenToApp(token) {
+    if (!token) return;
+    const onOk = (status) => {
+      if (status === 200) {
+        tokenSent = true;
+        updatePanel();
+      }
+    };
+    try {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url: TOKEN_URL,
+          headers: { 'Content-Type': 'application/json' },
+          data: JSON.stringify({ token }),
+          onload: (r) => onOk(r && r.status),
+          onerror: () => {},
+        });
+      } else if (typeof fetch === 'function') {
+        fetch(TOKEN_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        })
+          .then((r) => onOk(r.status))
+          .catch(() => {});
+      }
+    } catch (e) {}
+  }
+
+  function captureAuth(value) {
+    const token = normalizeBearer(value);
+    if (!token || token === lastToken) return;
+    lastToken = token;
+    tokenSent = false;
+    updatePanel();
+    sendTokenToApp(token);
+  }
+
+  function authFromHeaders(headers) {
+    if (!headers) return '';
+    try {
+      if (typeof headers.get === 'function') {
+        return (
+          headers.get('authorization') || headers.get('Authorization') || ''
+        );
+      }
+      if (Array.isArray(headers)) {
+        for (const pair of headers) {
+          if (pair && String(pair[0]).toLowerCase() === 'authorization')
+            return pair[1] || '';
+        }
+      } else if (typeof headers === 'object') {
+        for (const k of Object.keys(headers)) {
+          if (k.toLowerCase() === 'authorization') return headers[k] || '';
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function shouldInspectUrl(url) {
+    return (
+      url.indexOf('amae-koromo') !== -1 ||
+      url.indexOf('player_records') !== -1 ||
+      url.indexOf('games_by_id') !== -1 ||
+      url.indexOf('/api/v2/') !== -1
+    );
+  }
+
+  function inspectRequest(input, init) {
+    try {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input && input.url
+          ? input.url
+          : String(input || '');
+      if (!shouldInspectUrl(url)) return;
+      let auth = '';
+      if (init && init.headers) auth = authFromHeaders(init.headers);
+      if (!auth && input && input.headers)
+        auth = authFromHeaders(input.headers);
+      if (auth) captureAuth(auth);
+    } catch (e) {}
+  }
 
   let uuids = [];
   try {
@@ -47,6 +148,7 @@
   const originalFetch = window.fetch;
   if (typeof originalFetch === 'function') {
     window.fetch = function (input, init) {
+      inspectRequest(input, init);
       const url =
         typeof input === 'string'
           ? input
@@ -86,6 +188,24 @@
       return promise;
     };
   }
+
+  // Capture Authorization from XHR as a fallback.
+  if (typeof XMLHttpRequest === 'function') {
+    const originalSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    if (typeof originalSetHeader === 'function') {
+      XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+        try {
+          if (String(name).toLowerCase() === 'authorization') captureAuth(value);
+        } catch (e) {}
+        return originalSetHeader.apply(this, arguments);
+      };
+    }
+  }
+
+  // Retry delivery while the app is listening on localhost.
+  setInterval(() => {
+    if (lastToken && !tokenSent) sendTokenToApp(lastToken);
+  }, 2000);
 
   // Also pull UUIDs from fetched links/JSON in DOM occasionally (in case API
   // responses were cached before the script attached).
@@ -149,7 +269,12 @@
   }
 
   function updatePanel() {
-    if (countEl) countEl.textContent = 'amae-koromo: игр ' + uuids.length;
+    if (countEl) {
+      let text = 'amae-koromo: игр ' + uuids.length;
+      if (lastToken)
+        text += tokenSent ? ' · токен отправлен' : ' · токен найден';
+      countEl.textContent = text;
+    }
   }
 
   if (document.readyState === 'loading') {

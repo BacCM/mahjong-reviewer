@@ -2,10 +2,12 @@
 #include "tiles.hpp"
 
 #include <gio/gio.h>
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -530,6 +532,7 @@ App::App() {
 }
 
 App::~App() {
+    stop_token_listener();
     stop_progress_timer();
     if (proc_) {
         g_subprocess_force_exit(proc_);
@@ -3179,6 +3182,235 @@ void App::queue_batch_start() {
         this, nullptr);
 }
 
+bool App::start_token_listener() {
+    stop_token_listener();
+    GError *err = nullptr;
+    GSocketListener *listener = g_socket_listener_new();
+    GInetAddress *addr = g_inet_address_new_from_string("127.0.0.1");
+    GSocketAddress *sock = g_inet_socket_address_new(addr, 47653);
+    gboolean ok = g_socket_listener_add_address(
+        listener, sock, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP, nullptr,
+        nullptr, &err);
+    g_object_unref(sock);
+    g_object_unref(addr);
+    if (!ok) {
+        std::string msg = err ? err->message : "порт 47653 занят";
+        if (err) g_error_free(err);
+        g_object_unref(listener);
+        if (token_dialog_status_)
+            gtk_label_set_text(
+                GTK_LABEL(token_dialog_status_),
+                ("Не удалось запустить приём токена: " + msg).c_str());
+        return false;
+    }
+    token_listener_ = listener;
+    token_cancel_ = g_cancellable_new();
+    g_socket_listener_accept_async(listener, token_cancel_, on_token_accept,
+                                   this);
+    token_timeout_ = g_timeout_add_seconds(300, on_token_timeout, this);
+    return true;
+}
+
+void App::stop_token_listener() {
+    if (token_timeout_) {
+        g_source_remove(token_timeout_);
+        token_timeout_ = 0;
+    }
+    if (token_cancel_) {
+        g_cancellable_cancel(token_cancel_);
+        g_object_unref(token_cancel_);
+        token_cancel_ = nullptr;
+    }
+    if (token_listener_) {
+        g_socket_listener_close(token_listener_);
+        g_object_unref(token_listener_);
+        token_listener_ = nullptr;
+    }
+}
+
+void App::request_amae_token() {
+    std::string id = token_dialog_amae_entry_
+                         ? trimmed(gtk_entry_get_text(
+                               GTK_ENTRY(token_dialog_amae_entry_)))
+                         : "";
+    if (id.empty()) id = "120152999";
+    if (!start_token_listener()) return;
+    if (token_dialog_status_)
+        gtk_label_set_text(
+            GTK_LABEL(token_dialog_status_),
+            "Ожидание токена… Открыта страница amae-koromo. Если появится "
+            "кнопка Cap — нажмите «Я человек».");
+    std::string url = "https://amae-koromo.sapk.ch/player/" + id + "/9";
+    GError *err = nullptr;
+    if (!g_app_info_launch_default_for_uri(url.c_str(), nullptr, &err)) {
+        std::string msg = err ? err->message : "";
+        if (err) g_error_free(err);
+        if (token_dialog_status_)
+            gtk_label_set_text(
+                GTK_LABEL(token_dialog_status_),
+                ("Не удалось открыть браузер (" + msg +
+                 "). Откройте вручную: " + url)
+                    .c_str());
+    }
+}
+
+void App::on_get_amae_token(GtkButton *, gpointer user_data) {
+    static_cast<App *>(user_data)->request_amae_token();
+}
+
+gboolean App::on_token_timeout(gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    self->token_timeout_ = 0;
+    self->stop_token_listener();
+    if (self->token_dialog_status_)
+        gtk_label_set_text(GTK_LABEL(self->token_dialog_status_),
+                           "Время ожидания токена истекло. Нажмите «Получить "
+                           "токен…» ещё раз.");
+    return G_SOURCE_REMOVE;
+}
+
+void App::on_token_accept(GObject *source, GAsyncResult *res,
+                          gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    GError *err = nullptr;
+    GSocketConnection *conn = g_socket_listener_accept_finish(
+        G_SOCKET_LISTENER(source), res, nullptr, &err);
+    if (!conn) {
+        if (err) g_error_free(err);
+        return;
+    }
+    if (!self->token_listener_) {
+        g_object_unref(conn);
+        return;
+    }
+    GSocket *sock = g_socket_connection_get_socket(conn);
+    if (!sock) {
+        g_object_unref(conn);
+        return;
+    }
+    g_socket_set_timeout(sock, 3);
+
+    auto send_reply = [&](const char *status, const std::string &body) {
+        std::string resp = std::string("HTTP/1.1 ") + status +
+                           "\r\nContent-Type: application/json\r\n"
+                           "Content-Length: " +
+                           std::to_string(body.size()) +
+                           "\r\nConnection: close\r\n\r\n" + body;
+        size_t off = 0;
+        while (off < resp.size()) {
+            gssize n = g_socket_send(sock, resp.data() + off,
+                                     resp.size() - off, nullptr, nullptr);
+            if (n <= 0) break;
+            off += (size_t)n;
+        }
+    };
+
+    std::string req;
+    char buf[4096];
+    while (req.find("\r\n\r\n") == std::string::npos &&
+           req.find("\n\n") == std::string::npos && req.size() < 65536) {
+        GError *e = nullptr;
+        gssize n = g_socket_receive(sock, buf, sizeof(buf), nullptr, &e);
+        if (e) {
+            g_error_free(e);
+            break;
+        }
+        if (n <= 0) break;
+        req.append(buf, (size_t)n);
+    }
+
+    bool token_ok = false;
+    size_t hdr_end = req.find("\r\n\r\n");
+    size_t sep_len = 4;
+    if (hdr_end == std::string::npos) {
+        hdr_end = req.find("\n\n");
+        sep_len = 2;
+    }
+    if (hdr_end != std::string::npos) {
+        std::string head = req.substr(0, hdr_end);
+        size_t body_start = hdr_end + sep_len;
+        long content_len = 0;
+        bool is_post = false;
+        std::istringstream hs(head);
+        std::string line;
+        if (std::getline(hs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            is_post = line.rfind("POST ", 0) == 0;
+        }
+        while (std::getline(hs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string k = trimmed(line.substr(0, colon));
+            std::string v = trimmed(line.substr(colon + 1));
+            for (char &c : k)
+                c = (char)std::tolower((unsigned char)c);
+            if (k == "content-length") content_len = std::atol(v.c_str());
+        }
+        if (content_len < 0 || content_len > 65536) content_len = 0;
+        while ((long)(req.size() - body_start) < content_len &&
+               req.size() < 131072) {
+            GError *e = nullptr;
+            gssize n = g_socket_receive(sock, buf, sizeof(buf), nullptr, &e);
+            if (e) {
+                g_error_free(e);
+                break;
+            }
+            if (n <= 0) break;
+            req.append(buf, (size_t)n);
+        }
+        if (is_post && content_len > 0 &&
+            req.size() >= body_start + (size_t)content_len) {
+            std::string body =
+                req.substr(body_start, (size_t)content_len);
+            std::string token;
+            try {
+                auto j = nlohmann::json::parse(body);
+                token = trimmed(j.value("token", ""));
+            } catch (const std::exception &) {
+            }
+            std::string low = token;
+            for (char &c : low)
+                c = (char)std::tolower((unsigned char)c);
+            if (low.rfind("bearer ", 0) == 0)
+                token = trimmed(token.substr(7));
+            if (token.size() >= 16) {
+                std::string path = app_home() + "/amae-token.txt";
+                std::string content = token + "\n";
+                if (g_file_set_contents(path.c_str(), content.c_str(),
+                                        (gssize)content.size(), nullptr)) {
+#ifndef G_OS_WIN32
+                    g_chmod(path.c_str(), 0600);
+#endif
+                    token_ok = true;
+                    if (self->token_dialog_token_entry_)
+                        gtk_entry_set_text(
+                            GTK_ENTRY(self->token_dialog_token_entry_),
+                            token.c_str());
+                    if (self->token_dialog_status_)
+                        gtk_label_set_text(
+                            GTK_LABEL(self->token_dialog_status_),
+                            "Токен получен и сохранён в "
+                            "~/mahjong-reviewer/amae-token.txt.");
+                }
+            }
+        }
+    }
+    if (token_ok)
+        send_reply("200 OK", "{\"ok\":true}");
+    else
+        send_reply("400 Bad Request", "{\"ok\":false}");
+    g_io_stream_close(G_IO_STREAM(conn), nullptr, nullptr);
+    g_object_unref(conn);
+    if (token_ok) {
+        self->stop_token_listener();
+    } else if (self->token_listener_ && self->token_cancel_) {
+        g_socket_listener_accept_async(self->token_listener_,
+                                       self->token_cancel_, on_token_accept,
+                                       self);
+    }
+}
+
 void App::open_majsoul_dialog() {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
         "Скачать из Mahjong Soul", GTK_WINDOW(window_), GTK_DIALOG_MODAL,
@@ -3231,6 +3463,21 @@ void App::open_majsoul_dialog() {
         "необязательно; иначе берётся из amae-token.txt");
     gtk_widget_set_hexpand(tok_entry, TRUE);
     gtk_grid_attach(GTK_GRID(amae_grid), tok_entry, 1, 2, 1, 1);
+    GtkWidget *get_tok = gtk_button_new_with_label("Получить токен…");
+    gtk_widget_set_tooltip_text(
+        get_tok, "Открыть amae-koromo в браузере и принять токен автоматически "
+                 "(нужен userscript amae-history.user.js)");
+    g_signal_connect(get_tok, "clicked", G_CALLBACK(on_get_amae_token), this);
+    gtk_grid_attach(GTK_GRID(amae_grid), get_tok, 2, 2, 1, 1);
+    GtkWidget *tok_status = gtk_label_new(
+        "Токен нужен для amae-koromo; при 429 используется links.txt.");
+    gtk_label_set_xalign(GTK_LABEL(tok_status), 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(tok_status), TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(tok_status), "dim");
+    gtk_grid_attach(GTK_GRID(amae_grid), tok_status, 0, 3, 3, 1);
+    token_dialog_amae_entry_ = amae_entry;
+    token_dialog_token_entry_ = tok_entry;
+    token_dialog_status_ = tok_status;
     gtk_box_pack_start(GTK_BOX(box), amae_grid, FALSE, FALSE, 0);
     GtkWidget *file_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *from_file = gtk_button_new_with_label("Из файла…");
@@ -3308,6 +3555,10 @@ void App::open_majsoul_dialog() {
             }
         }
         if (links.empty() && amae_id.empty()) {
+            stop_token_listener();
+            token_dialog_amae_entry_ = nullptr;
+            token_dialog_token_entry_ = nullptr;
+            token_dialog_status_ = nullptr;
             gtk_widget_destroy(dialog);
             show_error(
                 "Укажите ссылку/UUID, файл или ID игрока amae-koromo "
@@ -3324,10 +3575,18 @@ void App::open_majsoul_dialog() {
             settings_changed = true;
         }
         if (settings_changed) save_settings();
+        stop_token_listener();
+        token_dialog_amae_entry_ = nullptr;
+        token_dialog_token_entry_ = nullptr;
+        token_dialog_status_ = nullptr;
         gtk_widget_destroy(dialog);
         start_majsoul_fetch(links, amae_id, depth, amae_token);
         return;
     }
+    stop_token_listener();
+    token_dialog_amae_entry_ = nullptr;
+    token_dialog_token_entry_ = nullptr;
+    token_dialog_status_ = nullptr;
     gtk_widget_destroy(dialog);
 }
 
