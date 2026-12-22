@@ -1411,7 +1411,40 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
                            tile_image_medium(e.tehai[i], hl), FALSE, FALSE, 0);
     }
     gtk_box_pack_start(GTK_BOX(hand_row), hand_tiles, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(left), hand_row, FALSE, FALSE, 0);
+
+    std::vector<Fuuro> own_melds;
+    if (e.table.valid)
+        own_melds = e.table.players[e.table.player_id].melds;
+    if (own_melds.empty() && !e.fuuros.empty()) own_melds = e.fuuros;
+
+    GtkWidget *meld_group = nullptr;
+    if (!own_melds.empty()) {
+        meld_group = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_box_pack_start(GTK_BOX(meld_group), dim_label("Открытия:"), FALSE,
+                           FALSE, 0);
+        GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        GtkWidget *row = nullptr;
+        int in_row = 0;
+        int self_id = e.table.valid ? e.table.player_id : -1;
+        for (const auto &f : own_melds) {
+            if (!row || in_row >= 2) {
+                row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+                gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
+                in_row = 0;
+            }
+            gtk_box_pack_start(GTK_BOX(row), own_meld_widget(f, self_id), FALSE,
+                               FALSE, 0);
+            in_row++;
+        }
+        gtk_box_pack_start(GTK_BOX(meld_group), rows, FALSE, FALSE, 0);
+        gtk_widget_set_margin_start(meld_group, 64);  // промежуток ~2 тайла
+        GtkWidget *top_line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_box_pack_start(GTK_BOX(top_line), hand_row, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(top_line), meld_group, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(left), top_line, FALSE, FALSE, 0);
+    } else {
+        gtk_box_pack_start(GTK_BOX(left), hand_row, FALSE, FALSE, 0);
+    }
 
     // Actual vs expected
     GtkWidget *cmp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -1426,31 +1459,6 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
     GtkWidget *right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_set_size_request(right, 318, -1);
     gtk_widget_set_valign(right, GTK_ALIGN_START);
-
-    std::vector<Fuuro> own_melds;
-    if (e.table.valid)
-        own_melds = e.table.players[e.table.player_id].melds;
-    if (own_melds.empty() && !e.fuuros.empty()) own_melds = e.fuuros;
-    if (!own_melds.empty()) {
-        gtk_box_pack_start(GTK_BOX(right), dim_label("Открытия:"), FALSE, FALSE,
-                           0);
-        GtkWidget *rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-        GtkWidget *row = nullptr;
-        int in_row = 0;
-        for (const auto &f : own_melds) {
-            if (!row || in_row >= 2) {
-                row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-                gtk_box_pack_start(GTK_BOX(rows), row, FALSE, FALSE, 0);
-                in_row = 0;
-            }
-            int self_id = e.table.valid ? e.table.player_id : -1;
-            gtk_box_pack_start(GTK_BOX(row), own_meld_widget(f, self_id), FALSE,
-                               FALSE, 0);
-            in_row++;
-        }
-        gtk_widget_set_margin_bottom(rows, 4);
-        gtk_box_pack_start(GTK_BOX(right), rows, FALSE, FALSE, 0);
-    }
 
     if (e.details.empty()) {
         gtk_box_pack_start(GTK_BOX(right),
