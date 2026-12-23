@@ -2,6 +2,7 @@
 
 #include <gio/gio.h>
 #include <gtk/gtk.h>
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -9,6 +10,26 @@
 #include "report.hpp"
 
 enum class BackTarget { Home, Stats, Library, Batch };
+
+struct StatsKyokuBar {
+    int kyoku = 0;
+    double match_pct = 0.0;
+    double ev_loss = 0.0;
+};
+
+struct StatsGameBar {
+    std::string date;
+    double rating = 0.0;
+    double ev_loss = 0.0;
+};
+
+enum StatsChartMetric {
+    STATS_MATCH_KYOKU = 0,
+    STATS_EVLOSS_KYOKU = 1,
+    STATS_RATING_GAMES = 2,
+    STATS_EVLOSS_GAMES = 3,
+    STATS_METRIC_COUNT = 4
+};
 
 struct LibraryEntry {
     std::string cache_key;
@@ -109,6 +130,7 @@ private:
                              const std::string &amae_player, int depth,
                              const std::string &amae_token);
     void load_stats();
+    void update_stats_chart_visibility();
     void adopt_report();
     int effective_jobs() const;
     void batch_refresh_progress();
@@ -171,6 +193,7 @@ private:
     static void on_open_stats(GtkButton *, gpointer);
     static void on_open_library(GtkButton *, gpointer);
     static void on_stats_refresh(GtkButton *, gpointer);
+    static void on_stats_metric_toggled(GtkToggleButton *, gpointer);
     static void on_stats_row_activated(GtkTreeView *, GtkTreePath *,
                                        GtkTreeViewColumn *, gpointer);
     static void on_stats_open(GtkButton *, gpointer);
@@ -242,8 +265,15 @@ private:
     GtkWidget *stats_summary_ = nullptr;
     GtkWidget *stats_view_ = nullptr;
     GtkListStore *stats_store_ = nullptr;
-    GtkWidget *stats_chart_ = nullptr;
+    GtkWidget *stats_charts_scroll_ = nullptr;
+    GtkWidget *stats_charts_box_ = nullptr;
+    GtkWidget *stats_no_chart_ = nullptr;
+    std::array<GtkWidget *, STATS_METRIC_COUNT> stats_chart_areas_{};
+    std::array<GtkWidget *, STATS_METRIC_COUNT> stats_chart_toggles_{};
+    std::vector<StatsKyokuBar> stats_kyoku_;
+    std::vector<StatsGameBar> stats_games_;
     double stats_match_avg_ = 0.0;
+    double stats_rating_avg_ = 0.0;
     BackTarget back_target_ = BackTarget::Home;
     GtkWidget *library_page_ = nullptr;
     GtkWidget *library_summary_ = nullptr;
@@ -306,7 +336,6 @@ private:
 #ifdef G_OS_WIN32
     void *batch_job_ = nullptr;
 #endif
-    std::vector<std::pair<int, double>> stats_bars_;
     guint progress_timer_ = 0;
     gint64 progress_start_us_ = 0;
     bool running_ = false;
