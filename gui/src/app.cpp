@@ -913,12 +913,17 @@ void App::build_stats_page() {
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_summary_, FALSE, FALSE, 0);
 
     GtkWidget *chart_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    static const char *scope_labels[2] = {"Раздачи", "Игры"};
-    for (int i = 0; i < 2; i++) {
+    static const char *scope_labels[STATS_SCOPE_COUNT] = {
+        "Раздачи", "Игры", "Джунме", "Ходы", "Место", "Комната"};
+    for (int i = 0; i < STATS_SCOPE_COUNT; i++) {
         GtkWidget *b = gtk_toggle_button_new_with_label(scope_labels[i]);
         GtkStyleContext *bc = gtk_widget_get_style_context(b);
         gtk_style_context_add_class(bc, "chart-toggle");
         gtk_style_context_add_class(bc, "scope");
+        if (i == STATS_SCOPE_MOVETYPE)
+            gtk_widget_set_tooltip_text(b, "Тип хода: сброс, взятие, риичи и т.д.");
+        if (i == STATS_SCOPE_SEAT)
+            gtk_widget_set_tooltip_text(b, "Место за столом / ветер");
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(b), i == 0);
         g_object_set_data(G_OBJECT(b), "mr-app", this);
         g_signal_connect(b, "toggled", G_CALLBACK(on_stats_scope_toggled),
@@ -2359,6 +2364,14 @@ void App::load_stats() {    std::string cli = default_mr_batch();
     auto s = j["summary"];
     stats_match_avg_ = s.value("match_pct", 0.0);
     stats_rating_avg_ = s.value("rating_avg", 0.0);
+    stats_ev_avg_ = s.value("ev_loss_avg", 0.0);
+    stats_place_avg_ = s.value("place_avg", 0.0);
+    for (int i = 0; i < 5; i++) stats_place_counts_[i] = 0;
+    if (s.contains("place_counts") && s["place_counts"].is_array()) {
+        for (int i = 0; i < 4 && i < (int)s["place_counts"].size(); i++)
+            if (s["place_counts"][i].is_number())
+                stats_place_counts_[i + 1] = s["place_counts"][i].get<int>();
+    }
     std::ostringstream summary;
     summary << "<b>Игр:</b> " << s.value("games", 0)
             << " · <b>Решений:</b> " << s.value("decisions", 0)
@@ -2366,6 +2379,16 @@ void App::load_stats() {    std::string cli = default_mr_batch();
             << " · <b>Match:</b> " << s.value("match_pct", 0.0) << "%"
             << " · <b>Ошибки:</b> " << s.value("error_pct", 0.0) << "%"
             << " · <b>EV loss/реш.:</b> " << s.value("ev_loss_avg", 0.0);
+    int placed = stats_place_counts_[1] + stats_place_counts_[2] +
+                 stats_place_counts_[3] + stats_place_counts_[4];
+    if (placed > 0) {
+        char avg_buf[32];
+        std::snprintf(avg_buf, sizeof(avg_buf), "%.2f", stats_place_avg_);
+        summary << " · <b>Места 1–4:</b> " << stats_place_counts_[1] << "/"
+                << stats_place_counts_[2] << "/" << stats_place_counts_[3]
+                << "/" << stats_place_counts_[4] << " (ср. " << avg_buf
+                << ")";
+    }
     gtk_label_set_markup(GTK_LABEL(stats_summary_), summary.str().c_str());
 
     gtk_list_store_clear(stats_store_);
@@ -2391,37 +2414,123 @@ void App::load_stats() {    std::string cli = default_mr_batch();
                            g.value("cache_key", "").c_str(), 8,
                            place.c_str(), -1);
     }
-    stats_kyoku_.clear();
+    for (auto &v : stats_chart_bars_) v.clear();
+    auto pct_of = [](int entries, int agree) {
+        return entries > 0 ? 100.0 * (double)agree / (double)entries : 0.0;
+    };
+
+    auto &ky = stats_chart_bars_[STATS_SCOPE_KYOKU];
+    ky.resize(16);
+    for (int i = 0; i < 16; i++) ky[i].label = kyoku_name(i);
     for (const auto &k : j["by_kyoku"]) {
-        StatsKyokuBar b;
-        b.kyoku = k.value("kyoku", 0);
+        int idx = k.value("kyoku", -1);
+        if (idx < 0 || idx >= 16) continue;
         int entries = k.value("entries", 0);
         int agree = k.value("agree", 0);
-        b.match_pct = entries > 0 ? 100.0 * agree / entries : 0.0;
-        b.ev_loss = k.value("ev_loss", 0.0);
-        stats_kyoku_.push_back(b);
+        ky[idx].entries = entries;
+        ky[idx].match_pct = pct_of(entries, agree);
+        ky[idx].ev_loss = k.value("ev_loss", 0.0);
+        ky[idx].has = entries > 0;
     }
-    stats_games_.clear();
-    for (const auto &g : j["games"]) {
-        StatsGameBar b;
-        b.date = g.value("played_at", "");
+
+    std::vector<const nlohmann::json *> game_ptrs;
+    for (const auto &g : j["games"]) game_ptrs.push_back(&g);
+    std::stable_sort(game_ptrs.begin(), game_ptrs.end(),
+                     [](const nlohmann::json *a, const nlohmann::json *b) {
+                         return a->value("played_at", "") <
+                                b->value("played_at", "");
+                     });
+    auto &gb = stats_chart_bars_[STATS_SCOPE_GAMES];
+    for (const auto *gp : game_ptrs) {
+        const auto &g = *gp;
+        StatsChartBar b;
+        std::string d = g.value("played_at", "");
+        b.label = d.size() >= 10 ? d.substr(8, 2) + "." + d.substr(5, 2) : d;
         auto sm = g["summary"];
+        b.entries = sm.value("total", 0);
         b.match_pct = sm.value("match_pct", 0.0);
         b.rating = sm.value("rating", 0.0);
         b.ev_loss = sm.value("ev_loss_total", 0.0);
-        stats_games_.push_back(std::move(b));
+        b.has = true;
+        gb.push_back(std::move(b));
     }
-    std::stable_sort(stats_games_.begin(), stats_games_.end(),
-                     [](const StatsGameBar &a, const StatsGameBar &b) {
-                         return a.date < b.date;
-                     });
+
+    auto &jb = stats_chart_bars_[STATS_SCOPE_JUNME];
+    jb.push_back({"1–6", 0, 0, 0, 0, false});
+    jb.push_back({"7–12", 0, 0, 0, 0, false});
+    jb.push_back({"13+", 0, 0, 0, 0, false});
+    for (const auto &k : j["by_junme"]) {
+        int junme = k.value("junme", 0);
+        int bi = junme <= 6 ? 0 : (junme <= 12 ? 1 : 2);
+        int entries = k.value("entries", 0);
+        int agree = k.value("agree", 0);
+        jb[bi].entries += entries;
+        jb[bi].match_pct += agree;
+        jb[bi].ev_loss += k.value("ev_loss", 0.0);
+        jb[bi].has = true;
+    }
+    for (auto &b : jb)
+        b.match_pct = pct_of(b.entries, (int)std::lround(b.match_pct));
+
+    static const std::pair<const char *, const char *> move_names[] = {
+        {"dahai", "Сброс"},   {"none", "Пропуск"}, {"chi", "Чи"},
+        {"pon", "Пон"},       {"reach", "Риичи"},  {"ankan", "Анкан"},
+        {"daiminkan", "Дайминкан"}, {"kakan", "Какан"}, {"hora", "Победа"}};
+    auto &mb = stats_chart_bars_[STATS_SCOPE_MOVETYPE];
+    for (const auto &mn : move_names) {
+        for (const auto &m : j["by_moves"]) {
+            if (m.value("move_type", "") != mn.first) continue;
+            int entries = m.value("entries", 0);
+            if (entries <= 0) break;
+            StatsChartBar b;
+            b.label = mn.second;
+            b.entries = entries;
+            b.match_pct = pct_of(entries, m.value("agree", 0));
+            b.ev_loss = m.value("ev_loss", 0.0);
+            b.has = true;
+            mb.push_back(std::move(b));
+            break;
+        }
+    }
+
+    static const char *seat_names[4] = {"Восток", "Юг", "Запад", "Север"};
+    auto &sb = stats_chart_bars_[STATS_SCOPE_SEAT];
+    for (int i = 0; i < 4; i++) {
+        StatsChartBar b;
+        b.label = seat_names[i];
+        for (const auto &m : j["by_seat"]) {
+            if (m.value("seat", -1) != i) continue;
+            int entries = m.value("entries", 0);
+            b.entries = entries;
+            b.match_pct = pct_of(entries, m.value("agree", 0));
+            b.ev_loss = m.value("ev_loss", 0.0);
+            b.has = entries > 0;
+            break;
+        }
+        sb.push_back(std::move(b));
+    }
+
+    auto &rb = stats_chart_bars_[STATS_SCOPE_ROOM];
+    for (const auto &r : j["by_rule"]) {
+        int entries = r.value("entries", 0);
+        if (entries <= 0) continue;
+        StatsChartBar b;
+        std::string raw_rule = r.value("rule", "");
+        b.label = raw_rule.empty() ? "—" : localize_rule(raw_rule);
+        b.entries = entries;
+        b.match_pct = pct_of(entries, r.value("agree", 0));
+        b.ev_loss = r.value("ev_loss", 0.0);
+        b.has = true;
+        rb.push_back(std::move(b));
+    }
+
     sync_stats_chart_controls();
     if (stats_chart_) gtk_widget_queue_draw(stats_chart_);
 }
 
 void App::sync_stats_chart_controls() {
     stats_syncing_charts_ = true;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < STATS_SCOPE_COUNT; i++) {
         GtkWidget *b = stats_scope_toggles_[i];
         if (b)
             gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(b),
@@ -2430,7 +2539,8 @@ void App::sync_stats_chart_controls() {
     for (int i = 0; i < STATS_METRIC_COUNT; i++) {
         GtkWidget *b = stats_metric_toggles_[i];
         if (!b) continue;
-        bool available = !(i == STATS_METRIC_RATING && stats_scope_ == 0);
+        bool available =
+            !(i == STATS_METRIC_RATING && stats_scope_ != STATS_SCOPE_GAMES);
         gtk_widget_set_sensitive(b, available);
         gtk_toggle_button_set_active(
             GTK_TOGGLE_BUTTON(b),
@@ -2455,7 +2565,7 @@ void App::on_stats_scope_toggled(GtkToggleButton *button, gpointer user_data) {
         g_object_get_data(G_OBJECT(button), "mr-app"));
     if (!self || self->stats_syncing_charts_) return;
     int scope = GPOINTER_TO_INT(user_data);
-    if (scope < 0 || scope > 1) return;
+    if (scope < 0 || scope >= STATS_SCOPE_COUNT) return;
     if (!gtk_toggle_button_get_active(button)) {
         // Keep one scope selected: restore the active one.
         self->sync_stats_chart_controls();
@@ -2473,7 +2583,8 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
 
-    const bool by_games = self->stats_scope_ == 1;
+    const bool by_games = self->stats_scope_ == STATS_SCOPE_GAMES;
+    const bool category = self->stats_scope_ >= STATS_SCOPE_JUNME;
     const bool show_match =
         self->stats_metric_active_[self->stats_scope_][STATS_METRIC_MATCH];
     const bool show_rating =
@@ -2482,7 +2593,7 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
     const bool show_ev =
         self->stats_metric_active_[self->stats_scope_][STATS_METRIC_EVLOSS];
     const bool show_pct = show_match || show_rating;
-    const double left = 56, top = 32, bottom = 28;
+    const double left = 56, top = 32, bottom = category ? 40 : 28;
     const bool dual_axis = show_pct && show_ev;
     const double right = dual_axis ? 54 : 14;
     double plot_w = alloc.width - left - right;
@@ -2500,29 +2611,13 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         return FALSE;
     }
 
-    int n = by_games ? (int)self->stats_games_.size() : 16;
-    std::vector<double> match_v(n, 0.0), rating_v(n, 0.0), ev_v(n, 0.0);
-    std::vector<char> has_v(n, 0);
-    if (by_games) {
-        for (int i = 0; i < n; i++) {
-            match_v[i] = self->stats_games_[i].match_pct;
-            rating_v[i] = self->stats_games_[i].rating;
-            ev_v[i] = self->stats_games_[i].ev_loss;
-            has_v[i] = 1;
-        }
-    } else {
-        for (const auto &b : self->stats_kyoku_) {
-            if (b.kyoku < 0 || b.kyoku >= n) continue;
-            match_v[b.kyoku] = b.match_pct;
-            ev_v[b.kyoku] = b.ev_loss;
-            has_v[b.kyoku] = 1;
-        }
-    }
+    const auto &bars = self->stats_chart_bars_[self->stats_scope_];
+    int n = (int)bars.size();
     double top_ev = 100.0;
     if (show_ev) {
         double maxv = 0.0;
-        for (int i = 0; i < n; i++)
-            if (has_v[i]) maxv = std::max(maxv, ev_v[i]);
+        for (const auto &b : bars)
+            if (b.has) maxv = std::max(maxv, b.ev_loss);
         if (maxv <= 0.0) {
             top_ev = 1.0;
         } else {
@@ -2591,9 +2686,12 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
             draw_y_label(label, alloc.width - right + 6, y + 3, false);
         }
     }
+    static const char *scope_titles[STATS_SCOPE_COUNT] = {
+        "Раздачи", "Игры", "Джунме", "Тип хода", "Место за столом",
+        "Комната"};
     cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
     cairo_move_to(cr, 4, top - 10);
-    cairo_show_text(cr, by_games ? "Игры" : "Раздачи");
+    cairo_show_text(cr, scope_titles[self->stats_scope_]);
     if (dual_axis) {
         cairo_set_font_size(cr, 9);
         cairo_set_source_rgb(cr, 0.60, 0.20, 0.16);
@@ -2602,8 +2700,10 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         cairo_set_font_size(cr, 10);
     }
 
-    if (n <= 0 || (by_games && self->stats_games_.empty()) ||
-        (!by_games && self->stats_kyoku_.empty())) {
+    bool any_bar = false;
+    for (const auto &b : bars)
+        if (b.has) any_bar = true;
+    if (n <= 0 || !any_bar) {
         cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
         cairo_set_font_size(cr, 14);
         cairo_move_to(cr, left + plot_w / 2.0 - 34, top + plot_h / 2.0);
@@ -2617,7 +2717,7 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
     double pad = std::min(2.0, w * 0.12);
     double bar_w = std::max(1.0, (w - 2.0 * pad) / series_count);
     for (int i = 0; i < n; i++) {
-        if (!has_v[i]) continue;
+        if (!bars[i].has) continue;
         int si = 0;
         double base_x = left + i * w + pad;
         auto draw_bar = [&](double value, double maxv, double r, double g,
@@ -2630,16 +2730,36 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
             cairo_fill(cr);
             si++;
         };
-        if (show_match) draw_bar(match_v[i], 100.0, 0.13, 0.45, 0.75);
-        if (show_rating) draw_bar(rating_v[i], 100.0, 0.16, 0.55, 0.36);
-        if (show_ev) draw_bar(ev_v[i], top_ev, 0.78, 0.27, 0.22);
+        if (show_match) draw_bar(bars[i].match_pct, 100.0, 0.13, 0.45, 0.75);
+        if (show_rating) draw_bar(bars[i].rating, 100.0, 0.16, 0.55, 0.36);
+        if (show_ev) draw_bar(bars[i].ev_loss, top_ev, 0.78, 0.27, 0.22);
     }
 
     cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
-    if (!by_games) {
+    if (category) {
+        cairo_set_font_size(cr, 9);
+        for (int i = 0; i < n; i++) {
+            const std::string &label = bars[i].label;
+            cairo_text_extents_t ext;
+            cairo_text_extents(cr, label.c_str(), &ext);
+            double x = left + i * w + w / 2.0 - ext.width / 2.0;
+            cairo_move_to(cr, x, alloc.height - 22);
+            cairo_show_text(cr, label.c_str());
+            if (bars[i].has) {
+                char cnt[32];
+                g_snprintf(cnt, sizeof(cnt), "%d", bars[i].entries);
+                cairo_text_extents(cr, cnt, &ext);
+                x = left + i * w + w / 2.0 - ext.width / 2.0;
+                cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+                cairo_move_to(cr, x, alloc.height - 9);
+                cairo_show_text(cr, cnt);
+                cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+            }
+        }
+    } else if (!by_games) {
         cairo_set_font_size(cr, 10);
         for (int i = 0; i < n; i++) {
-            std::string label = kyoku_name(i);
+            const std::string &label = bars[i].label;
             cairo_text_extents_t ext;
             cairo_text_extents(cr, label.c_str(), &ext);
             double x = left + i * w + w / 2.0 - ext.width / 2.0;
@@ -2650,10 +2770,7 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         cairo_set_font_size(cr, 9);
         int step = std::max(1, (int)std::ceil(n / 12.0));
         for (int i = 0; i < n; i += step) {
-            const std::string &d = self->stats_games_[i].date;
-            std::string label = d;
-            if (d.size() >= 10)
-                label = d.substr(8, 2) + "." + d.substr(5, 2);
+            const std::string &label = bars[i].label;
             cairo_text_extents_t ext;
             cairo_text_extents(cr, label.c_str(), &ext);
             double x = left + i * w + w / 2.0 - ext.width / 2.0;
@@ -2663,9 +2780,9 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
     }
     double ev_sum = 0.0;
     int ev_count = 0;
-    for (int i = 0; i < n; i++) {
-        if (!has_v[i]) continue;
-        ev_sum += ev_v[i];
+    for (const auto &b : bars) {
+        if (!b.has) continue;
+        ev_sum += b.ev_loss;
         ev_count++;
     }
     double avg_ev = ev_count > 0 ? ev_sum / ev_count : 0.0;

@@ -11,17 +11,13 @@
 
 enum class BackTarget { Home, Stats, Library, Batch };
 
-struct StatsKyokuBar {
-    int kyoku = 0;
-    double match_pct = 0.0;
-    double ev_loss = 0.0;
-};
-
-struct StatsGameBar {
-    std::string date;
+struct StatsChartBar {
+    std::string label;
+    int entries = 0;
     double match_pct = 0.0;
     double rating = 0.0;
     double ev_loss = 0.0;
+    bool has = false;
 };
 
 enum StatsMetric {
@@ -29,6 +25,16 @@ enum StatsMetric {
     STATS_METRIC_RATING = 1,
     STATS_METRIC_EVLOSS = 2,
     STATS_METRIC_COUNT = 3
+};
+
+enum StatsScope {
+    STATS_SCOPE_KYOKU = 0,
+    STATS_SCOPE_GAMES = 1,
+    STATS_SCOPE_JUNME = 2,
+    STATS_SCOPE_MOVETYPE = 3,
+    STATS_SCOPE_SEAT = 4,
+    STATS_SCOPE_ROOM = 5,
+    STATS_SCOPE_COUNT = 6
 };
 
 struct LibraryEntry {
@@ -195,6 +201,7 @@ private:
     static void on_stats_refresh(GtkButton *, gpointer);
     static void on_stats_metric_toggled(GtkToggleButton *, gpointer);
     static void on_stats_scope_toggled(GtkToggleButton *, gpointer);
+    static void on_stats_chart_clicked(GtkWidget *, GdkEventButton *, gpointer);
     static void on_stats_row_activated(GtkTreeView *, GtkTreePath *,
                                        GtkTreeViewColumn *, gpointer);
     static void on_stats_open(GtkButton *, gpointer);
@@ -267,15 +274,18 @@ private:
     GtkWidget *stats_view_ = nullptr;
     GtkListStore *stats_store_ = nullptr;
     GtkWidget *stats_chart_ = nullptr;
-    std::array<GtkWidget *, 2> stats_scope_toggles_{};
+    std::array<GtkWidget *, STATS_SCOPE_COUNT> stats_scope_toggles_{};
     std::array<GtkWidget *, STATS_METRIC_COUNT> stats_metric_toggles_{};
-    std::vector<StatsKyokuBar> stats_kyoku_;
-    std::vector<StatsGameBar> stats_games_;
+    std::array<std::vector<StatsChartBar>, STATS_SCOPE_COUNT> stats_chart_bars_;
     double stats_match_avg_ = 0.0;
     double stats_rating_avg_ = 0.0;
-    int stats_scope_ = 0;  // 0 = раздачи (kyoku), 1 = игры
-    bool stats_metric_active_[2][STATS_METRIC_COUNT] = {
-        {true, false, false}, {true, true, true}};
+    double stats_ev_avg_ = 0.0;
+    int stats_place_counts_[5] = {0, 0, 0, 0, 0};
+    double stats_place_avg_ = 0.0;
+    int stats_scope_ = STATS_SCOPE_KYOKU;
+    bool stats_metric_active_[STATS_SCOPE_COUNT][STATS_METRIC_COUNT] = {
+        {true, false, false}, {true, true, true}, {true, false, true},
+        {true, false, true},   {true, false, true}, {true, false, true}};
     bool stats_syncing_charts_ = false;
     BackTarget back_target_ = BackTarget::Home;
     GtkWidget *library_page_ = nullptr;

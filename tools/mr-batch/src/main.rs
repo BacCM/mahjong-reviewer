@@ -1746,9 +1746,23 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut rating_sum = 0.0;
     let mut ev_loss = 0.0;
     let mut by_kyoku: BTreeMap<i64, (i64, i64, i64, f64)> = BTreeMap::new();
+    let mut by_junme: BTreeMap<i64, (i64, i64, i64, f64)> = BTreeMap::new();
+    let mut by_moves: BTreeMap<String, (i64, i64, f64)> = BTreeMap::new();
+    let mut by_seats: BTreeMap<i64, (i64, i64, f64)> = BTreeMap::new();
+    let mut by_rules: BTreeMap<String, (i64, i64, i64, f64, f64)> = BTreeMap::new();
+    let mut place_counts = [0i64; 4];
+    let mut place_sum = 0i64;
+    let mut place_games = 0i64;
     let mut game_errors: Vec<i64> = Vec::with_capacity(games.len());
     for g in &games {
         total_games += 1;
+        if let Some(p) = game_place(g, &logs_dir).as_u64() {
+            if (1..=4).contains(&p) {
+                place_counts[(p - 1) as usize] += 1;
+                place_sum += p as i64;
+                place_games += 1;
+            }
+        }
         let s = &g["summary"];
         let (errs, _, _, _) = game_error_counts(g, thresholds);
         game_errors.push(errs);
@@ -1772,10 +1786,64 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                 e.3 += k["ev_loss"].as_f64().unwrap_or(0.0);
             }
         }
+        if let Some(arr) = g.get("by_junme").and_then(|v| v.as_array()) {
+            for k in arr {
+                let key = k["junme"].as_i64().unwrap_or(0);
+                let e = by_junme.entry(key).or_insert((0, 0, 0, 0.0));
+                e.0 += k["entries"].as_i64().unwrap_or(0);
+                e.1 += k["agree"].as_i64().unwrap_or(0);
+                e.2 += k["disagree"].as_i64().unwrap_or(0);
+                e.3 += k["ev_loss"].as_f64().unwrap_or(0.0);
+            }
+        }
+        let rule = g["rule"].as_str().unwrap_or("").to_string();
+        let r = by_rules.entry(rule).or_insert((0, 0, 0, 0.0, 0.0));
+        r.0 += 1;
+        r.4 += s["rating"].as_f64().unwrap_or(0.0);
+        if let Some(dec) = g.get("decisions").and_then(|v| v.as_array()) {
+            for d in dec {
+                let mt = d["move_type"].as_str().unwrap_or("").to_string();
+                let acc = d["acceptance"].as_str().unwrap_or("");
+                let loss = d["ev_loss"].as_f64().unwrap_or(0.0);
+                let agree_inc = if acc == "agree" { 1i64 } else { 0i64 };
+                let m = by_moves.entry(mt).or_insert((0, 0, 0.0));
+                m.0 += 1;
+                m.1 += agree_inc;
+                m.2 += loss;
+                let seat = d["seat"].as_i64().unwrap_or(0);
+                let st = by_seats.entry(seat).or_insert((0, 0, 0.0));
+                st.0 += 1;
+                st.1 += agree_inc;
+                st.2 += loss;
+                r.1 += 1;
+                r.2 += agree_inc;
+                r.3 += loss;
+            }
+        }
     }
     let by_kyoku_json: Vec<Value> = by_kyoku
         .into_iter()
         .map(|(k, (t, a, d, l))| json!({"kyoku": k, "entries": t, "agree": a, "disagree": d, "ev_loss": round3(l)}))
+        .collect();
+    let by_junme_json: Vec<Value> = by_junme
+        .into_iter()
+        .map(|(k, (t, a, d, l))| json!({"junme": k, "entries": t, "agree": a, "disagree": d, "ev_loss": round3(l)}))
+        .collect();
+    let by_moves_json: Vec<Value> = by_moves
+        .into_iter()
+        .map(|(k, (t, a, l))| json!({"move_type": k, "entries": t, "agree": a, "ev_loss": round3(l)}))
+        .collect();
+    let by_seats_json: Vec<Value> = by_seats
+        .into_iter()
+        .map(|(k, (t, a, l))| json!({"seat": k, "entries": t, "agree": a, "ev_loss": round3(l)}))
+        .collect();
+    let by_rules_json: Vec<Value> = by_rules
+        .into_iter()
+        .map(|(k, (g, t, a, l, rs))| json!({
+            "rule": k, "games": g, "entries": t, "agree": a,
+            "ev_loss": round3(l),
+            "rating_avg": round3(if g > 0 { rs / g as f64 } else { 0.0 })
+        }))
         .collect();
     let summary = json!({
         "games": total_games,
@@ -1785,6 +1853,8 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         "error_pct": round3(if total_decisions > 0 { disagree as f64 * 100.0 / total_decisions as f64 } else { 0.0 }),
         "ev_loss_total": round3(ev_loss),
         "ev_loss_avg": round3(if total_decisions > 0 { ev_loss / total_decisions as f64 } else { 0.0 }),
+        "place_avg": round3(if place_games > 0 { place_sum as f64 / place_games as f64 } else { 0.0 }),
+        "place_counts": place_counts,
     });
     if json_mode {
         let light: Vec<Value> = games
@@ -1810,7 +1880,10 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             })
             .collect();
         println!("{}", serde_json::to_string(&json!({
-            "summary": summary, "games": light, "by_kyoku": by_kyoku_json
+            "summary": summary, "games": light,
+            "by_kyoku": by_kyoku_json, "by_junme": by_junme_json,
+            "by_moves": by_moves_json, "by_seat": by_seats_json,
+            "by_rule": by_rules_json
         })).unwrap_or_default());
     } else {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
