@@ -247,8 +247,13 @@ window { background-color: #f4f3ef; }
 .actual-row { background-color: #e8f0fe; }
 list row:selected { background-color: #cfe3ff; }
 list row:selected label { color: #15233b; }
-.chart-toggle { padding: 4px 10px; }
-.chart-toggle:checked { background-image: none; background-color: #2f6fd0; color: #ffffff; border-color: #2f6fd0; }
+.chart-toggle { padding: 2px 8px; min-height: 0; font-size: 11px; }
+.chart-toggle:checked { background-image: none; color: #ffffff; }
+.chart-toggle.scope { padding: 2px 6px; }
+.chart-toggle.scope:checked { background-color: #555555; border-color: #555555; }
+.chart-toggle.match:checked { background-color: #2173bf; border-color: #2173bf; }
+.chart-toggle.rating:checked { background-color: #298c5c; border-color: #298c5c; }
+.chart-toggle.evloss:checked { background-color: #c74638; border-color: #c74638; }
 .filter-active { background-image: none; background-color: #2f6fd0; color: #ffffff; }
 button.filter-active { background-image: none; background-color: #2f6fd0; color: #ffffff; border-color: #2f6fd0; }
 .big-title { font-size: 26px; font-weight: bold; }
@@ -907,50 +912,46 @@ void App::build_stats_page() {
     gtk_label_set_xalign(GTK_LABEL(stats_summary_), 0.0);
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_summary_, FALSE, FALSE, 0);
 
-    GtkWidget *chart_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *chart_lbl = gtk_label_new("Графики:");
-    gtk_style_context_add_class(gtk_widget_get_style_context(chart_lbl), "dim");
-    gtk_box_pack_start(GTK_BOX(chart_controls), chart_lbl, FALSE, FALSE, 0);
-    static const char *chart_labels[STATS_METRIC_COUNT] = {
-        "Match% по раздачам", "EV Loss по раздачам", "Рейтинг по играм",
-        "EV Loss по играм"};
-    for (int i = 0; i < STATS_METRIC_COUNT; i++) {
-        GtkWidget *b = gtk_toggle_button_new_with_label(chart_labels[i]);
-        gtk_style_context_add_class(gtk_widget_get_style_context(b),
-                                    "chart-toggle");
+    GtkWidget *chart_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    static const char *scope_labels[2] = {"Раздачи", "Игры"};
+    for (int i = 0; i < 2; i++) {
+        GtkWidget *b = gtk_toggle_button_new_with_label(scope_labels[i]);
+        GtkStyleContext *bc = gtk_widget_get_style_context(b);
+        gtk_style_context_add_class(bc, "chart-toggle");
+        gtk_style_context_add_class(bc, "scope");
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(b), i == 0);
+        g_object_set_data(G_OBJECT(b), "mr-app", this);
+        g_signal_connect(b, "toggled", G_CALLBACK(on_stats_scope_toggled),
+                         GINT_TO_POINTER(i));
+        gtk_box_pack_start(GTK_BOX(chart_controls), b, FALSE, FALSE, 0);
+        stats_scope_toggles_[i] = b;
+    }
+    GtkWidget *sep = gtk_label_new("|");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sep), "dim");
+    gtk_box_pack_start(GTK_BOX(chart_controls), sep, FALSE, FALSE, 2);
+    static const char *metric_labels[STATS_METRIC_COUNT] = {
+        "Match%", "Рейтинг", "EV Loss"};
+    static const char *metric_classes[STATS_METRIC_COUNT] = {
+        "match", "rating", "evloss"};
+    for (int i = 0; i < STATS_METRIC_COUNT; i++) {
+        GtkWidget *b = gtk_toggle_button_new_with_label(metric_labels[i]);
+        GtkStyleContext *bc = gtk_widget_get_style_context(b);
+        gtk_style_context_add_class(bc, "chart-toggle");
+        gtk_style_context_add_class(bc, metric_classes[i]);
+        gtk_toggle_button_set_active(
+            GTK_TOGGLE_BUTTON(b), stats_metric_active_[0][i]);
         g_object_set_data(G_OBJECT(b), "mr-app", this);
         g_signal_connect(b, "toggled", G_CALLBACK(on_stats_metric_toggled),
                          GINT_TO_POINTER(i));
         gtk_box_pack_start(GTK_BOX(chart_controls), b, FALSE, FALSE, 0);
-        stats_chart_toggles_[i] = b;
+        stats_metric_toggles_[i] = b;
     }
     gtk_box_pack_start(GTK_BOX(stats_page_), chart_controls, FALSE, FALSE, 0);
 
-    stats_charts_scroll_ = gtk_scrolled_window_new(nullptr, nullptr);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(stats_charts_scroll_),
-                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(stats_charts_scroll_, -1, 200);
-    stats_charts_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_container_add(GTK_CONTAINER(stats_charts_scroll_), stats_charts_box_);
-    for (int i = 0; i < STATS_METRIC_COUNT; i++) {
-        GtkWidget *area = gtk_drawing_area_new();
-        gtk_widget_set_size_request(area, -1, 190);
-        g_object_set_data(G_OBJECT(area), "mr-stats-metric",
-                          GINT_TO_POINTER(i));
-        g_signal_connect(area, "draw", G_CALLBACK(on_stats_draw), this);
-        gtk_box_pack_start(GTK_BOX(stats_charts_box_), area, FALSE, FALSE, 0);
-        stats_chart_areas_[i] = area;
-    }
-    stats_no_chart_ = gtk_label_new("Выберите показатель для графика.");
-    gtk_style_context_add_class(gtk_widget_get_style_context(stats_no_chart_),
-                                "dim");
-    gtk_widget_set_halign(stats_no_chart_, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(stats_charts_box_), stats_no_chart_, FALSE,
-                       FALSE, 0);
-    gtk_widget_set_no_show_all(stats_no_chart_, TRUE);
-    gtk_box_pack_start(GTK_BOX(stats_page_), stats_charts_scroll_, FALSE, FALSE,
-                       0);
+    stats_chart_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(stats_chart_, -1, 220);
+    g_signal_connect(stats_chart_, "draw", G_CALLBACK(on_stats_draw), this);
+    gtk_box_pack_start(GTK_BOX(stats_page_), stats_chart_, FALSE, FALSE, 0);
 
     stats_store_ = gtk_list_store_new(9, G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
@@ -2405,6 +2406,7 @@ void App::load_stats() {    std::string cli = default_mr_batch();
         StatsGameBar b;
         b.date = g.value("played_at", "");
         auto sm = g["summary"];
+        b.match_pct = sm.value("match_pct", 0.0);
         b.rating = sm.value("rating", 0.0);
         b.ev_loss = sm.value("ev_loss_total", 0.0);
         stats_games_.push_back(std::move(b));
@@ -2413,83 +2415,116 @@ void App::load_stats() {    std::string cli = default_mr_batch();
                      [](const StatsGameBar &a, const StatsGameBar &b) {
                          return a.date < b.date;
                      });
-    update_stats_chart_visibility();
+    sync_stats_chart_controls();
+    if (stats_chart_) gtk_widget_queue_draw(stats_chart_);
 }
 
-void App::update_stats_chart_visibility() {
-    if (!stats_charts_box_ || !stats_charts_scroll_) return;
-    int visible = 0;
-    for (int i = 0; i < STATS_METRIC_COUNT; i++) {
-        GtkWidget *t = stats_chart_toggles_[i];
-        bool on = t && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(t));
-        GtkWidget *area = stats_chart_areas_[i];
-        if (area) {
-            gtk_widget_set_visible(area, on);
-            if (on) gtk_widget_queue_draw(area);
-        }
-        if (on) visible++;
+void App::sync_stats_chart_controls() {
+    stats_syncing_charts_ = true;
+    for (int i = 0; i < 2; i++) {
+        GtkWidget *b = stats_scope_toggles_[i];
+        if (b)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(b),
+                                         stats_scope_ == i);
     }
-    if (stats_no_chart_) gtk_widget_set_visible(stats_no_chart_, visible == 0);
-    int height = visible == 0 ? 60 : (visible == 1 ? 200 : 394);
-    gtk_widget_set_size_request(stats_charts_scroll_, -1, height);
+    for (int i = 0; i < STATS_METRIC_COUNT; i++) {
+        GtkWidget *b = stats_metric_toggles_[i];
+        if (!b) continue;
+        bool available = !(i == STATS_METRIC_RATING && stats_scope_ == 0);
+        gtk_widget_set_sensitive(b, available);
+        gtk_toggle_button_set_active(
+            GTK_TOGGLE_BUTTON(b),
+            available && stats_metric_active_[stats_scope_][i]);
+    }
+    stats_syncing_charts_ = false;
 }
 
 void App::on_stats_metric_toggled(GtkToggleButton *button, gpointer user_data) {
     App *self = static_cast<App *>(
         g_object_get_data(G_OBJECT(button), "mr-app"));
-    if (!self) return;
-    (void)user_data;
-    self->update_stats_chart_visibility();
+    if (!self || self->stats_syncing_charts_) return;
+    int metric = GPOINTER_TO_INT(user_data);
+    if (metric < 0 || metric >= STATS_METRIC_COUNT) return;
+    self->stats_metric_active_[self->stats_scope_][metric] =
+        gtk_toggle_button_get_active(button);
+    if (self->stats_chart_) gtk_widget_queue_draw(self->stats_chart_);
+}
+
+void App::on_stats_scope_toggled(GtkToggleButton *button, gpointer user_data) {
+    App *self = static_cast<App *>(
+        g_object_get_data(G_OBJECT(button), "mr-app"));
+    if (!self || self->stats_syncing_charts_) return;
+    int scope = GPOINTER_TO_INT(user_data);
+    if (scope < 0 || scope > 1) return;
+    if (!gtk_toggle_button_get_active(button)) {
+        // Keep one scope selected: restore the active one.
+        self->sync_stats_chart_controls();
+        return;
+    }
+    self->stats_scope_ = scope;
+    self->sync_stats_chart_controls();
+    if (self->stats_chart_) gtk_widget_queue_draw(self->stats_chart_);
 }
 
 gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) {
     App *self = static_cast<App *>(user_data);
-    int metric = GPOINTER_TO_INT(
-        g_object_get_data(G_OBJECT(widget), "mr-stats-metric"));
-    if (metric < 0 || metric >= STATS_METRIC_COUNT)
-        metric = STATS_MATCH_KYOKU;
-
     GtkAllocation alloc;
     gtk_widget_get_allocation(widget, &alloc);
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
 
-    const double left = 56, right = 14, top = 30, bottom = 28;
+    const bool by_games = self->stats_scope_ == 1;
+    const bool show_match =
+        self->stats_metric_active_[self->stats_scope_][STATS_METRIC_MATCH];
+    const bool show_rating =
+        by_games &&
+        self->stats_metric_active_[self->stats_scope_][STATS_METRIC_RATING];
+    const bool show_ev =
+        self->stats_metric_active_[self->stats_scope_][STATS_METRIC_EVLOSS];
+    const bool show_pct = show_match || show_rating;
+    const double left = 56, top = 32, bottom = 28;
+    const bool dual_axis = show_pct && show_ev;
+    const double right = dual_axis ? 54 : 14;
     double plot_w = alloc.width - left - right;
     double plot_h = alloc.height - top - bottom;
     if (plot_w < 20 || plot_h < 20) return FALSE;
 
-    bool ev_loss =
-        metric == STATS_EVLOSS_KYOKU || metric == STATS_EVLOSS_GAMES;
-    bool by_games =
-        metric == STATS_RATING_GAMES || metric == STATS_EVLOSS_GAMES;
-    const char *title = "Match% по раздачам";
-    double color_r = 0.13, color_g = 0.45, color_b = 0.75;
-    if (metric == STATS_EVLOSS_KYOKU) {
-        title = "EV Loss по раздачам";
-        color_r = 0.86; color_g = 0.47; color_b = 0.10;
-    } else if (metric == STATS_RATING_GAMES) {
-        title = "Рейтинг по играм";
-        color_r = 0.16; color_g = 0.55; color_b = 0.36;
-    } else if (metric == STATS_EVLOSS_GAMES) {
-        title = "EV Loss по играм";
-        color_r = 0.78; color_g = 0.27; color_b = 0.22;
+    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 10);
+    if (!show_match && !show_rating && !show_ev) {
+        cairo_set_font_size(cr, 13);
+        cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+        cairo_move_to(cr, left + plot_w / 2.0 - 68, top + plot_h / 2.0);
+        cairo_show_text(cr, "Выберите показатель");
+        return FALSE;
     }
 
-    size_t item_count =
-        by_games ? self->stats_games_.size() : self->stats_kyoku_.size();
-    double top_value = 100.0;
-    if (ev_loss) {
-        double maxv = 0.0;
-        if (by_games) {
-            for (const auto &b : self->stats_games_)
-                maxv = std::max(maxv, b.ev_loss);
-        } else {
-            for (const auto &b : self->stats_kyoku_)
-                maxv = std::max(maxv, b.ev_loss);
+    int n = by_games ? (int)self->stats_games_.size() : 16;
+    std::vector<double> match_v(n, 0.0), rating_v(n, 0.0), ev_v(n, 0.0);
+    std::vector<char> has_v(n, 0);
+    if (by_games) {
+        for (int i = 0; i < n; i++) {
+            match_v[i] = self->stats_games_[i].match_pct;
+            rating_v[i] = self->stats_games_[i].rating;
+            ev_v[i] = self->stats_games_[i].ev_loss;
+            has_v[i] = 1;
         }
+    } else {
+        for (const auto &b : self->stats_kyoku_) {
+            if (b.kyoku < 0 || b.kyoku >= n) continue;
+            match_v[b.kyoku] = b.match_pct;
+            ev_v[b.kyoku] = b.ev_loss;
+            has_v[b.kyoku] = 1;
+        }
+    }
+    double top_ev = 100.0;
+    if (show_ev) {
+        double maxv = 0.0;
+        for (int i = 0; i < n; i++)
+            if (has_v[i]) maxv = std::max(maxv, ev_v[i]);
         if (maxv <= 0.0) {
-            top_value = 1.0;
+            top_ev = 1.0;
         } else {
             double raw = maxv / 5.0;
             double mag = std::pow(10.0, std::floor(std::log10(raw)));
@@ -2503,31 +2538,19 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
                     break;
                 }
             }
-            top_value = nice * mag * 5.0;
+            top_ev = nice * mag * 5.0;
         }
     }
+    const bool left_is_ev = show_ev && !show_pct;
+    const double left_top = left_is_ev ? top_ev : 100.0;
 
-    double avg = 0.0;
-    if (metric == STATS_MATCH_KYOKU) {
-        avg = self->stats_match_avg_;
-    } else if (metric == STATS_RATING_GAMES) {
-        avg = self->stats_rating_avg_;
-    } else if (by_games) {
-        if (!self->stats_games_.empty()) {
-            double sum = 0.0;
-            for (const auto &b : self->stats_games_) sum += b.ev_loss;
-            avg = sum / (double)self->stats_games_.size();
-        }
-    } else if (!self->stats_kyoku_.empty()) {
-        double sum = 0.0;
-        for (const auto &b : self->stats_kyoku_) sum += b.ev_loss;
-        avg = sum / (double)self->stats_kyoku_.size();
-    }
-
-    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
-                           CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 10);
-
+    auto draw_y_label = [&](const char *label, double x, double y,
+                            bool align_right) {
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, label, &ext);
+        cairo_move_to(cr, align_right ? x - ext.width : x, y);
+        cairo_show_text(cr, label);
+    };
     for (int i = 0; i <= 5; i++) {
         double y = top + plot_h * (1.0 - i / 5.0);
         cairo_set_source_rgb(cr, i == 0 ? 0.45 : 0.82,
@@ -2536,35 +2559,51 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         cairo_move_to(cr, left, y);
         cairo_line_to(cr, alloc.width - right, y);
         cairo_stroke(cr);
-
         char label[32];
-        if (ev_loss) {
-            double value = top_value * i / 5.0;
-            double step = top_value / 5.0;
-            if (step < 0.1)
-                g_snprintf(label, sizeof(label), "%.3f", value);
-            else if (step < 1.0)
+        if (left_is_ev) {
+            double value = left_top * i / 5.0;
+            double step = left_top / 5.0;
+            if (step < 1.0)
                 g_snprintf(label, sizeof(label), "%.2f", value);
             else if (step < 10.0)
                 g_snprintf(label, sizeof(label), "%.1f", value);
             else
                 g_snprintf(label, sizeof(label), "%.0f", value);
         } else {
-            g_snprintf(label, sizeof(label), "%d%%",
-                       (int)std::lround(top_value * i / 5.0));
+            g_snprintf(label, sizeof(label), "%d%%", i * 20);
         }
-        cairo_text_extents_t ext;
-        cairo_text_extents(cr, label, &ext);
         cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
-        cairo_move_to(cr, left - 8 - ext.width, y + 3);
-        cairo_show_text(cr, label);
+        draw_y_label(label, left - 8, y + 3, true);
+    }
+    if (dual_axis) {
+        cairo_set_source_rgb(cr, 0.60, 0.20, 0.16);
+        for (int i = 0; i <= 5; i++) {
+            double y = top + plot_h * (1.0 - i / 5.0);
+            char label[32];
+            double value = top_ev * i / 5.0;
+            double step = top_ev / 5.0;
+            if (step < 1.0)
+                g_snprintf(label, sizeof(label), "%.2f", value);
+            else if (step < 10.0)
+                g_snprintf(label, sizeof(label), "%.1f", value);
+            else
+                g_snprintf(label, sizeof(label), "%.0f", value);
+            draw_y_label(label, alloc.width - right + 6, y + 3, false);
+        }
+    }
+    cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+    cairo_move_to(cr, 4, top - 10);
+    cairo_show_text(cr, by_games ? "Игры" : "Раздачи");
+    if (dual_axis) {
+        cairo_set_font_size(cr, 9);
+        cairo_set_source_rgb(cr, 0.60, 0.20, 0.16);
+        cairo_move_to(cr, alloc.width - right - 64, top - 10);
+        cairo_show_text(cr, "EV Loss (справа)");
+        cairo_set_font_size(cr, 10);
     }
 
-    cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
-    cairo_move_to(cr, 4, top - 9);
-    cairo_show_text(cr, title);
-
-    if (item_count == 0) {
+    if (n <= 0 || (by_games && self->stats_games_.empty()) ||
+        (!by_games && self->stats_kyoku_.empty())) {
         cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
         cairo_set_font_size(cr, 14);
         cairo_move_to(cr, left + plot_w / 2.0 - 34, top + plot_h / 2.0);
@@ -2572,22 +2611,33 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         return FALSE;
     }
 
-    cairo_set_source_rgb(cr, color_r, color_g, color_b);
-    if (!by_games) {
-        const int n = 16;
-        double w = plot_w / n;
-        for (const auto &b : self->stats_kyoku_) {
-            if (b.kyoku < 0 || b.kyoku >= n) continue;
-            double value = metric == STATS_MATCH_KYOKU ? b.match_pct : b.ev_loss;
-            double frac = std::clamp(value / top_value, 0.0, 1.0);
+    int series_count = (show_match ? 1 : 0) + (show_rating ? 1 : 0) +
+                       (show_ev ? 1 : 0);
+    double w = plot_w / (double)n;
+    double pad = std::min(2.0, w * 0.12);
+    double bar_w = std::max(1.0, (w - 2.0 * pad) / series_count);
+    for (int i = 0; i < n; i++) {
+        if (!has_v[i]) continue;
+        int si = 0;
+        double base_x = left + i * w + pad;
+        auto draw_bar = [&](double value, double maxv, double r, double g,
+                            double b) {
+            double frac = std::clamp(value / maxv, 0.0, 1.0);
             double h = plot_h * frac;
-            double x = left + b.kyoku * w + 2.0;
-            cairo_rectangle(cr, x, top + plot_h - h, std::max(1.0, w - 4.0),
-                            h);
+            cairo_set_source_rgb(cr, r, g, b);
+            cairo_rectangle(cr, base_x + si * bar_w, top + plot_h - h,
+                            std::max(1.0, bar_w - 0.5), h);
             cairo_fill(cr);
-        }
+            si++;
+        };
+        if (show_match) draw_bar(match_v[i], 100.0, 0.13, 0.45, 0.75);
+        if (show_rating) draw_bar(rating_v[i], 100.0, 0.16, 0.55, 0.36);
+        if (show_ev) draw_bar(ev_v[i], top_ev, 0.78, 0.27, 0.22);
+    }
+
+    cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+    if (!by_games) {
         cairo_set_font_size(cr, 10);
-        cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
         for (int i = 0; i < n; i++) {
             std::string label = kyoku_name(i);
             cairo_text_extents_t ext;
@@ -2597,24 +2647,9 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
             cairo_show_text(cr, label.c_str());
         }
     } else {
-        int n = (int)self->stats_games_.size();
-        double w = plot_w / (double)n;
-        double pad = std::min(2.0, w * 0.15);
-        for (int i = 0; i < n; i++) {
-            const StatsGameBar &g = self->stats_games_[i];
-            double value =
-                metric == STATS_RATING_GAMES ? g.rating : g.ev_loss;
-            double frac = std::clamp(value / top_value, 0.0, 1.0);
-            double h = plot_h * frac;
-            double x = left + i * w + pad;
-            cairo_rectangle(cr, x, top + plot_h - h,
-                            std::max(1.0, w - 2.0 * pad), h);
-            cairo_fill(cr);
-        }
         cairo_set_font_size(cr, 9);
-        cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
-        int label_step = std::max(1, (int)std::ceil(n / 12.0));
-        for (int i = 0; i < n; i += label_step) {
+        int step = std::max(1, (int)std::ceil(n / 12.0));
+        for (int i = 0; i < n; i += step) {
             const std::string &d = self->stats_games_[i].date;
             std::string label = d;
             if (d.size() >= 10)
@@ -2626,27 +2661,33 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
             cairo_show_text(cr, label.c_str());
         }
     }
-
-    if (avg > 0.0) {
-        double y = top + plot_h * (1.0 - std::clamp(avg / top_value, 0.0, 1.0));
-        cairo_set_source_rgb(cr, 0.88, 0.45, 0.08);
-        double dashes[] = {6.0, 4.0};
+    double ev_sum = 0.0;
+    int ev_count = 0;
+    for (int i = 0; i < n; i++) {
+        if (!has_v[i]) continue;
+        ev_sum += ev_v[i];
+        ev_count++;
+    }
+    double avg_ev = ev_count > 0 ? ev_sum / ev_count : 0.0;
+    bool single = series_count == 1;
+    auto avg_line = [&](double value, double maxv, double r, double g,
+                        double b, const char *text) {
+        if (value <= 0.0) return;
+        double y =
+            top + plot_h * (1.0 - std::clamp(value / maxv, 0.0, 1.0));
+        cairo_set_source_rgba(cr, r, g, b, single ? 0.95 : 0.72);
+        double dashes[] = {5.0, 4.0};
         cairo_set_dash(cr, dashes, 2, 0.0);
-        cairo_set_line_width(cr, 1.6);
+        cairo_set_line_width(cr, single ? 1.6 : 1.2);
         cairo_move_to(cr, left, y);
         cairo_line_to(cr, alloc.width - right, y);
         cairo_stroke(cr);
         cairo_set_dash(cr, nullptr, 0, 0.0);
         cairo_set_line_width(cr, 1.0);
+        if (!single || !text) return;
         cairo_set_font_size(cr, 10);
-
-        char label[64];
-        if (metric == STATS_MATCH_KYOKU)
-            g_snprintf(label, sizeof(label), "Среднее %.1f%%", avg);
-        else
-            g_snprintf(label, sizeof(label), "Среднее %.1f", avg);
         cairo_text_extents_t ext;
-        cairo_text_extents(cr, label, &ext);
+        cairo_text_extents(cr, text, &ext);
         double tx = alloc.width - right - ext.width - 6;
         double ty = y - 5;
         if (ty < top + 8) ty = y + ext.height + 3;
@@ -2654,9 +2695,26 @@ gboolean App::on_stats_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) 
         cairo_rectangle(cr, tx - 3, ty - ext.height - 1, ext.width + 6,
                         ext.height + 4);
         cairo_fill(cr);
-        cairo_set_source_rgb(cr, 0.72, 0.33, 0.04);
+        cairo_set_source_rgb(cr, r * 0.8, g * 0.8, b * 0.8);
         cairo_move_to(cr, tx, ty);
-        cairo_show_text(cr, label);
+        cairo_show_text(cr, text);
+    };
+    if (show_match) {
+        char text[64];
+        g_snprintf(text, sizeof(text), "Среднее %.1f%%",
+                   self->stats_match_avg_);
+        avg_line(self->stats_match_avg_, 100.0, 0.13, 0.45, 0.75, text);
+    }
+    if (show_rating) {
+        char text[64];
+        g_snprintf(text, sizeof(text), "Среднее %.1f",
+                   self->stats_rating_avg_);
+        avg_line(self->stats_rating_avg_, 100.0, 0.16, 0.55, 0.36, text);
+    }
+    if (show_ev) {
+        char text[64];
+        g_snprintf(text, sizeof(text), "Среднее %.1f", avg_ev);
+        avg_line(avg_ev, top_ev, 0.78, 0.27, 0.22, text);
     }
     return FALSE;
 }
