@@ -273,13 +273,32 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
                 });
             }
         }
-        log_stage("amae", &format!("Страница {pages}: получено игр — {}", items.len()));
+        log_stage(
+            "amae",
+            &format!(
+                "Страница {pages}: записей — {}, всего игр — {}",
+                items.len(),
+                uuids.len()
+            ),
+        );
+        if uuids.len() >= limit {
+            break;
+        }
         let Some(st) = last_start else { break };
-        let next_end = st.saturating_mul(1000).saturating_sub(1);
-        if next_end >= end_ms || items.len() < 100 {
+        // amae returns startTime in seconds; tolerate millisecond timestamps too.
+        let st_ms = if st > 100_000_000_000 {
+            st
+        } else {
+            st.saturating_mul(1000)
+        };
+        let next_end = st_ms.saturating_sub(1);
+        if next_end >= end_ms {
             break;
         }
         end_ms = next_end;
+        // The API may return fewer than 100 records per page (e.g. 15), so an
+        // incomplete page does not mean the end of the history. Continue by
+        // cursor until the requested count is collected or a page is empty.
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
     Ok(uuids)
