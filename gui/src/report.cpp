@@ -35,6 +35,11 @@ void parse_move(const json &j, Move &m) {
     if (tgt != j.end() && tgt->is_number()) m.target = tgt->get<int>();
     auto t = j.find("tsumogiri");
     if (t != j.end() && t->is_boolean()) m.tsumogiri = t->get<bool>();
+    auto c = j.find("consumed");
+    if (c != j.end() && c->is_array()) {
+        for (const auto &v : *c)
+            if (v.is_string()) m.consumed.push_back(v.get<std::string>());
+    }
 }
 
 std::vector<Move> parse_moves(const json &j) {
@@ -114,9 +119,14 @@ std::string acceptance_text(const std::string &a) {
     return a;
 }
 
+bool is_call_action(const std::string &type) {
+    return type == "chi" || type == "pon" || type == "daiminkan" ||
+           type == "ankan" || type == "kakan";
+}
+
 bool same_move(const Move &a, const Move &b) {
     return a.type == b.type && a.target == b.target && a.pai == b.pai &&
-           a.tsumogiri == b.tsumogiri;
+           a.tsumogiri == b.tsumogiri && a.consumed == b.consumed;
 }
 
 bool moves_equal(const std::vector<Move> &a, const std::vector<Move> &b) {
@@ -126,11 +136,57 @@ bool moves_equal(const std::vector<Move> &a, const std::vector<Move> &b) {
     return true;
 }
 
+bool same_action(const Move &a, const Move &b) {
+    if (is_call_action(a.type) || is_call_action(b.type))
+        return a.type == b.type;
+    return same_move(a, b);
+}
+
+bool candidate_matches(const std::vector<Move> &cand,
+                       const std::vector<Move> &ref) {
+    if (cand.empty() || ref.empty()) return false;
+    if (is_call_action(cand.front().type))
+        return same_action(cand.front(), ref.front());
+    return moves_equal(cand, ref);
+}
+
+std::vector<Candidate> group_candidates(const std::vector<Candidate> &details) {
+    std::vector<Candidate> groups;
+    std::map<std::string, int> pos;
+    for (int i = 0; i < (int)details.size(); i++) {
+        const Candidate &c = details[i];
+        if (c.moves.empty()) continue;
+        const std::string &type = c.moves.front().type;
+        if (!is_call_action(type)) {
+            groups.push_back(c);
+            continue;
+        }
+        auto it = pos.find(type);
+        if (it == pos.end()) {
+            pos[type] = (int)groups.size();
+            groups.push_back(c);
+        } else {
+            Candidate &g = groups[it->second];
+            if (c.has_review &&
+                (!g.has_review || c.pt_exp_total > g.pt_exp_total))
+                g = c;
+        }
+    }
+    std::stable_sort(groups.begin(), groups.end(),
+                     [](const Candidate &a, const Candidate &b) {
+                         if (a.has_review != b.has_review)
+                             return a.has_review && !b.has_review;
+                         if (a.has_review && b.has_review)
+                             return a.pt_exp_total > b.pt_exp_total;
+                         return false;
+                     });
+    return groups;
+}
+
 void compute_entry_ev_loss(Entry &e) {
     e.has_ev_loss = false;
     e.ev_loss = 0.0;
     if (e.actual.empty()) return;
-    const Move &actual = e.actual.front();
     double best = -1e300;
     bool has_best = false;
     for (const auto &c : e.details) {
@@ -141,13 +197,13 @@ void compute_entry_ev_loss(Entry &e) {
     if (!has_best) return;
     for (const auto &c : e.details) {
         if (!c.has_review || c.moves.empty()) continue;
-        if (same_move(c.moves.front(), actual)) {
+        if (moves_equal(c.moves, e.actual)) {
             e.ev_loss = std::max(0.0, best - c.pt_exp_total);
             e.has_ev_loss = true;
             return;
         }
     }
-    if (!e.expected.empty() && same_move(actual, e.expected.front())) {
+    if (!e.expected.empty() && moves_equal(e.actual, e.expected)) {
         e.ev_loss = 0.0;
         e.has_ev_loss = true;
     }
@@ -190,20 +246,40 @@ GtkWidget *moves_widget(const std::vector<Move> &moves) {
     return box;
 }
 
-GtkWidget *candidate_action_widget(const Move &m) {
+GtkWidget *candidate_action_widget(const Candidate &c) {
+    const Move &m = c.moves.front();
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
-    gtk_widget_set_size_request(box, 105, -1);
-    if (!m.pai.empty()) {
+    gtk_widget_set_size_request(box, 120, -1);
+    const Move *follow = nullptr;
+    if (c.moves.size() > 1 && c.moves[1].type == "dahai" &&
+        !c.moves[1].pai.empty())
+        follow = &c.moves[1];
+
+    if (!m.pai.empty())
         gtk_box_pack_start(GTK_BOX(box), tile_image_medium(m.pai), FALSE, FALSE,
                            0);
-        if (m.type != "dahai") {
-            GtkWidget *l = gtk_label_new(move_label(m).c_str());
-            gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim");
-            gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
-        }
-    } else {
+    if (m.type != "dahai") {
+        std::string text = move_label(m);
+        if (follow) text += " →";
+        GtkWidget *l = gtk_label_new(text.c_str());
+        gtk_style_context_add_class(gtk_widget_get_style_context(l), "dim");
+        gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
+        if (follow)
+            gtk_box_pack_start(GTK_BOX(box), tile_image_medium(follow->pai),
+                               FALSE, FALSE, 0);
+    } else if (m.pai.empty()) {
         GtkWidget *l = gtk_label_new(move_label(m).c_str());
         gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
+    }
+
+    if (is_call_action(m.type)) {
+        std::string tip = move_label(m);
+        if (!m.consumed.empty()) {
+            tip += " · взято:";
+            for (const auto &t : m.consumed) tip += " " + t;
+        }
+        if (follow) tip += " · сброс после взятия: " + follow->pai;
+        gtk_widget_set_tooltip_text(box, tip.c_str());
     }
     return box;
 }
@@ -260,13 +336,15 @@ int bakaze_index(const std::string &s) {
     return 0;
 }
 
-void remove_called_discard(TablePlayer &p, const std::string &pai) {
+bool remove_called_discard(TablePlayer &p, const std::string &pai) {
     for (int i = (int)p.discards.size() - 1; i >= 0; --i) {
         if (p.discards[i].pai == pai) {
+            bool was_riichi_marker = p.discards[i].riichi;
             p.discards.erase(p.discards.begin() + i);
-            return;
+            return was_riichi_marker;
         }
     }
+    return false;
 }
 
 std::vector<std::string> string_array(const json &j, const char *key) {
@@ -294,6 +372,7 @@ void parse_mjai_tables(const json &j, Report &out) {
     for (int i = 0; i < 4; i++) names[i] = "Игрок " + std::to_string(i + 1);
     TableState cur;
     std::array<bool, 4> pending_riichi{{false, false, false, false}};
+    std::array<bool, 4> carry_riichi{{false, false, false, false}};
     std::map<int, std::vector<TableSnap>> snaps;
     int junme = 0;
 
@@ -336,7 +415,10 @@ void parse_mjai_tables(const json &j, Report &out) {
                 cur.players[i] = TablePlayer{};
                 cur.players[i].name = names[i];
             }
-            for (int i = 0; i < 4; i++) pending_riichi[i] = false;
+            for (int i = 0; i < 4; i++) {
+                pending_riichi[i] = false;
+                carry_riichi[i] = false;
+            }
             junme = 0;
         } else if (!cur.valid) {
             continue;
@@ -355,16 +437,18 @@ void parse_mjai_tables(const json &j, Report &out) {
             d.pai = pai;
             auto tg = ev.find("tsumogiri");
             d.tsumogiri = tg != ev.end() && tg->is_boolean() && tg->get<bool>();
-            d.riichi = pending_riichi[actor];
+            d.riichi = pending_riichi[actor] || carry_riichi[actor];
             pending_riichi[actor] = false;
+            carry_riichi[actor] = false;
             cur.players[actor].discards.push_back(d);
             if (actor != out.player_id) add_snap(actor, pai, false);
         } else if (type == "chi" || type == "pon" || type == "daiminkan") {
             int actor = (int)num_or(ev, "actor", -1);
             int target = (int)num_or(ev, "target", -1);
             std::string pai = str_or(ev, "pai");
-            if (target >= 0 && target < 4)
-                remove_called_discard(cur.players[target], pai);
+            if (target >= 0 && target < 4 &&
+                remove_called_discard(cur.players[target], pai))
+                carry_riichi[target] = true;
             if (actor >= 0 && actor < 4) {
                 Fuuro f;
                 f.type = type;
@@ -1319,8 +1403,9 @@ GtkWidget *ReportView::build_board_cell(const Entry &e, int actor,
             bool hl_last = actor == e.last_actor && actor != t.player_id &&
                            !e.at_opponent_kakan && i + 1 == n &&
                            d.pai == e.tile;
+            int rot = (seat_rot + (d.riichi ? 90 : 0)) % 360;
             return tile_image_small_rotated_marked(
-                d.pai, seat_rot, d.riichi || hl_last, d.tsumogiri);
+                d.pai, rot, d.riichi || hl_last, d.tsumogiri);
         };
 
         if (side) {
@@ -1587,17 +1672,15 @@ void ReportView::update_board() {
     gtk_widget_show_all(board_area_);
 }
 
-GtkWidget *ReportView::build_candidate_row(const Candidate &c, double best,
-                                           const Move &expected_move,
-                                           const Move &actual_move) const {
+GtkWidget *ReportView::build_candidate_row(
+    const Candidate &c, double best, const std::vector<Move> &expected_moves,
+    const std::vector<Move> &actual_moves) const {
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_style_context_add_class(gtk_widget_get_style_context(row), "cand-row");
     if (c.moves.empty()) return row;
-    const Move &m = c.moves.front();
 
-    bool is_actual = !actual_move.type.empty() && same_move(m, actual_move);
-    bool is_expected =
-        !expected_move.type.empty() && same_move(m, expected_move);
+    bool is_actual = candidate_matches(c.moves, actual_moves);
+    bool is_expected = candidate_matches(c.moves, expected_moves);
     if (is_expected)
         gtk_style_context_add_class(gtk_widget_get_style_context(row),
                                     "expected-row");
@@ -1605,7 +1688,7 @@ GtkWidget *ReportView::build_candidate_row(const Candidate &c, double best,
         gtk_style_context_add_class(gtk_widget_get_style_context(row),
                                     "actual-row");
 
-    gtk_box_pack_start(GTK_BOX(row), candidate_action_widget(m), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), candidate_action_widget(c), FALSE, FALSE, 0);
 
     std::string danger =
         c.has_review ? fmt("%.4f%%", c.houjuu_prob * 100.0) : "—";
@@ -1706,10 +1789,11 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
     gtk_box_pack_start(GTK_BOX(body), left, TRUE, TRUE, 0);
 
     GtkWidget *right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    gtk_widget_set_size_request(right, 318, -1);
+    gtk_widget_set_size_request(right, 333, -1);
     gtk_widget_set_valign(right, GTK_ALIGN_START);
 
-    if (e.details.empty()) {
+    std::vector<Candidate> candidates = group_candidates(e.details);
+    if (candidates.empty()) {
         gtk_box_pack_start(GTK_BOX(right),
                            dim_label("Нет подробных оценок для этой раздачи."),
                            FALSE, FALSE, 0);
@@ -1723,7 +1807,7 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         if (c.has_review) best = std::max(best, c.pt_exp_total);
 
     GtkWidget *thead = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    GtkWidget *h_action = fixed_label("Ход", 105, true);
+    GtkWidget *h_action = fixed_label("Ход", 120, true);
     GtkWidget *h_risk = fixed_label("Риск", 75, true);
     GtkWidget *h_ev = fixed_label("EV", 70, true);
     GtkWidget *h_delta = fixed_label("ΔEV", 55, true);
@@ -1736,32 +1820,30 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
     gtk_box_pack_start(GTK_BOX(thead), h_delta, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(right), thead, FALSE, FALSE, 0);
 
-    Move expected_move = e.expected.empty() ? Move{} : e.expected.front();
-    Move actual_move = e.actual.empty() ? Move{} : e.actual.front();
-
     std::vector<int> valid;
-    for (int i = 0; i < (int)e.details.size(); i++)
-        if (!e.details[i].moves.empty()) valid.push_back(i);
+    for (int i = 0; i < (int)candidates.size(); i++)
+        if (!candidates[i].moves.empty()) valid.push_back(i);
 
-    std::vector<bool> shown(e.details.size(), false);
+    std::vector<bool> shown(candidates.size(), false);
     int top = std::min<int>(4, (int)valid.size());
     for (int i = 0; i < top; i++) {
         int idx = valid[i];
         gtk_box_pack_start(GTK_BOX(right),
-                           build_candidate_row(e.details[idx], best,
-                                               expected_move, actual_move),
+                           build_candidate_row(candidates[idx], best,
+                                               e.expected, e.actual),
                            FALSE, FALSE, 0);
         shown[idx] = true;
     }
 
     // Keep the actual move visible even if it is outside the top 4.
-    if (!actual_move.type.empty()) {
+    if (!e.actual.empty()) {
         for (int idx : valid) {
             if (shown[idx]) continue;
-            if (!same_move(e.details[idx].moves.front(), actual_move)) continue;
+            if (!candidate_matches(candidates[idx].moves, e.actual))
+                continue;
             gtk_box_pack_start(GTK_BOX(right),
-                               build_candidate_row(e.details[idx], best,
-                                                   expected_move, actual_move),
+                               build_candidate_row(candidates[idx], best,
+                                                   e.expected, e.actual),
                                FALSE, FALSE, 0);
             shown[idx] = true;
             break;
@@ -1775,15 +1857,15 @@ GtkWidget *ReportView::build_entry_card(const Entry &e) const {
         GtkWidget *expander = gtk_expander_new(nullptr);
         char label[64];
         std::snprintf(label, sizeof(label), "Показать все %d вариантов",
-                      (int)e.details.size());
+                      (int)candidates.size());
         gtk_expander_set_label(GTK_EXPANDER(expander), label);
         GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         gtk_container_set_border_width(GTK_CONTAINER(box), 4);
         for (int idx : valid) {
             if (shown[idx]) continue;
             gtk_box_pack_start(GTK_BOX(box),
-                               build_candidate_row(e.details[idx], best,
-                                                   expected_move, actual_move),
+                               build_candidate_row(candidates[idx], best,
+                                                   e.expected, e.actual),
                                FALSE, FALSE, 0);
         }
         gtk_container_add(GTK_CONTAINER(expander), box);

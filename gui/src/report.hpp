@@ -12,6 +12,7 @@ struct Move {
     int target = -1;
     std::string pai;
     bool tsumogiri = false;
+    std::vector<std::string> consumed;
 };
 
 struct Fuuro {
@@ -126,8 +127,8 @@ private:
     void select_entry(int ordinal, bool scroll);
     void refresh_card_selection();
     GtkWidget *build_candidate_row(const Candidate &c, double best,
-                                   const Move &expected_move,
-                                   const Move &actual_move) const;
+                                   const std::vector<Move> &expected_moves,
+                                   const std::vector<Move> &actual_moves) const;
     int error_ordinal_in_kyoku(int kyoku_index, int entry_index) const;
     void navigate_error(int direction);
     void scroll_to_card(int ordinal);
