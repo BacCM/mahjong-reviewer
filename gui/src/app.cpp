@@ -2977,6 +2977,16 @@ void App::show_error(const std::string &text) {
     gtk_widget_destroy(dialog);
 }
 
+void App::show_warning(const std::string &text) {
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(window_), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING,
+        GTK_BUTTONS_OK, "%s", text.c_str());
+    gtk_window_set_title(GTK_WINDOW(dialog),
+                         "Скачивание из Mahjong Soul");
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+}
+
 void App::start_progress_timer() {
     progress_start_us_ = g_get_monotonic_time();
     if (!progress_timer_)
@@ -3907,13 +3917,13 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     std::vector<std::string> effective_links = links;
     std::string effective_amae = amae_player;
     int limit = depth > 0 ? depth : 20;
+    std::string list_warning;
     if (effective_links.empty() && !amae_player.empty()) {
         std::string games_path = app_home() + "/downloads/amae-games.txt";
         GStatBuf st;
         gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-        bool fresh = g_stat(games_path.c_str(), &st) == 0 &&
-                     now - (gint64)st.st_mtime <= 900;
-        if (fresh) {
+        bool have_file = g_stat(games_path.c_str(), &st) == 0;
+        if (have_file) {
             std::ifstream gf(games_path);
             std::string line;
             while ((int)effective_links.size() < limit &&
@@ -3921,7 +3931,20 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
                 std::string t = trimmed(line);
                 if (!t.empty()) effective_links.push_back(t);
             }
-            if (!effective_links.empty()) effective_amae.clear();
+            if (!effective_links.empty()) {
+                effective_amae.clear();
+                gint64 age_min = now > (gint64)st.st_mtime
+                                     ? (now - (gint64)st.st_mtime) / 60
+                                     : 0;
+                if (age_min >= 15) {
+                    list_warning =
+                        "Список amae-games.txt устарел (обновлён " +
+                        std::to_string(age_min) +
+                        " мин назад). Новые игры могли не попасть: откройте "
+                        "страницу amae-koromo с userscript 1.4.0, чтобы "
+                        "обновить список.";
+                }
+            }
         }
     }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
@@ -3959,6 +3982,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     majsoul_added_ = 0;
     majsoul_skipped_ = 0;
     majsoul_error_.clear();
+    majsoul_warning_ = list_warning;
     majsoul_proc_done_ = false;
     majsoul_stream_done_ = false;
     majsoul_finished_ = false;
@@ -3970,6 +3994,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     gtk_widget_set_sensitive(batch_stop_button_, TRUE);
     if (batch_majsoul_button_) gtk_widget_set_sensitive(batch_majsoul_button_, FALSE);
     batch_log_clear();
+    if (!list_warning.empty()) batch_log_append("Предупреждение: " + list_warning);
     if (!effective_amae.empty())
         batch_log_append("Запуск mr-fetch (amae ID " + effective_amae + ")…");
     else if (!effective_links.empty() && links.empty())
@@ -4078,6 +4103,17 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
                           std::to_string(rounds) + " раздач)";
         self->batch_log_append(msg);
         set_status("Уже было: " + std::to_string(self->majsoul_skipped_));
+    } else if (event == "warning") {
+        std::string w = ev.value("message", "");
+        if (!w.empty()) {
+            if (self->majsoul_warning_.empty())
+                self->majsoul_warning_ = w;
+            else if (self->majsoul_warning_.find(w) == std::string::npos)
+                self->majsoul_warning_ += "\n" + w;
+            self->batch_log_append("Предупреждение: " + w);
+            set_status("Предупреждение: " + w);
+            dbg("majsoul warning: " + w);
+        }
     } else if (event == "error") {
         std::string e = ev.value("error", "");
         if (self->majsoul_error_.empty()) self->majsoul_error_ = e;
@@ -4163,6 +4199,18 @@ void App::maybe_finish_majsoul() {
             [](gpointer p) -> gboolean {
                 App *a = static_cast<App *>(p);
                 if (!a->batch_proc_) a->batch_start();
+                return G_SOURCE_REMOVE;
+            },
+            this);
+    }
+    if (!majsoul_warning_.empty()) {
+        g_timeout_add(
+            450,
+            [](gpointer p) -> gboolean {
+                App *a = static_cast<App *>(p);
+                if (!a->majsoul_warning_.empty())
+                    a->show_warning("Скачивание завершено с предупреждением:\n\n" +
+                                    a->majsoul_warning_);
                 return G_SOURCE_REMOVE;
             },
             this);

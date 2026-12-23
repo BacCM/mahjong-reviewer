@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mahjong Reviewer — список игр из amae-koromo
 // @namespace    https://github.com/BacCM/mahjong-reviewer
-// @version      1.3.0
+// @version      1.4.0
 // @description  Собирает UUID игр со страницы игрока amae-koromo (雀魂牌谱屋), сохраняет список и передаёт токен в Mahjong Reviewer.
 // @match        https://amae-koromo.sapk.ch/*
 // @match        https://saki.sapk.ch/*
@@ -25,6 +25,7 @@
   } catch (e) {}
 
   const STORAGE_KEY = 'mr_amae_uuids_v1';
+  const TIMES_KEY = 'mr_amae_times_v1';
   const UUID_RE = /^[0-9]{6}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const TOKEN_URL = 'http://127.0.0.1:47653/amae-token';
   const GAMES_URL = 'http://127.0.0.1:47653/amae-games';
@@ -114,9 +115,12 @@
 
   function sendGamesToApp() {
     if (!uuids.length) return;
-    const list = uuids
-      .slice()
-      .sort((a, b) => String(b).slice(0, 6).localeCompare(String(a).slice(0, 6)));
+    const list = uuids.slice().sort((a, b) => {
+      const ta = startTimes[a] || 0;
+      const tb = startTimes[b] || 0;
+      if (ta !== tb) return tb - ta;
+      return String(b).slice(0, 6).localeCompare(String(a).slice(0, 6));
+    });
     const payload = JSON.stringify({ uuids: list });
     const mark = (status) => {
       if (status === 200) {
@@ -224,27 +228,68 @@
   }
 
   let uuids = [];
+  const startTimes = {};
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) uuids = parsed.filter((x) => typeof x === 'string');
     }
+    const rawTimes = localStorage.getItem(TIMES_KEY);
+    if (rawTimes) {
+      const parsed = JSON.parse(rawTimes);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const k of Object.keys(parsed)) {
+          const num = Number(parsed[k]);
+          if (UUID_RE.test(k) && Number.isFinite(num) && num > 0)
+            startTimes[k.toLowerCase()] = num;
+        }
+      }
+    }
   } catch (e) {}
 
   function save() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(uuids));
+      localStorage.setItem(TIMES_KEY, JSON.stringify(startTimes));
     } catch (e) {}
   }
 
-  function addUuid(u) {
+  function addUuid(u, startTime) {
     if (typeof u !== 'string' || !UUID_RE.test(u)) return;
     const lower = u.toLowerCase();
+    const ts = Number(startTime);
+    let changed = false;
     if (!uuids.includes(lower)) {
       uuids.push(lower);
+      changed = true;
+    }
+    if (Number.isFinite(ts) && ts > 0 && startTimes[lower] !== ts) {
+      startTimes[lower] = ts;
+      changed = true;
+    }
+    if (changed) {
       save();
       updatePanel();
+    }
+  }
+
+  function collectFromJson(data) {
+    const arr = Array.isArray(data)
+      ? data
+      : data && Array.isArray(data.result)
+      ? data.result
+      : data && Array.isArray(data.games)
+      ? data.games
+      : null;
+    if (!arr) return;
+    for (const item of arr) {
+      if (item && typeof item === 'object') {
+        addUuid(
+          item.uuid || item.game_uuid || '',
+          item.startTime || item.start_time || item.start_time_ms || 0
+        );
+      }
     }
   }
 
@@ -268,19 +313,7 @@
                   .clone()
                   .json()
                   .then((data) => {
-                    const arr = Array.isArray(data)
-                      ? data
-                      : data && Array.isArray(data.result)
-                      ? data.result
-                      : data && Array.isArray(data.games)
-                      ? data.games
-                      : null;
-                    if (!arr) return;
-                    for (const item of arr) {
-                      if (item && typeof item === 'object') {
-                        addUuid(item.uuid || item.game_uuid || '');
-                      }
-                    }
+                    collectFromJson(data);
                   })
                   .catch(() => {});
               } catch (e) {}
@@ -292,7 +325,7 @@
     };
   }
 
-  // Capture Authorization from XHR as a fallback.
+  // Capture Authorization and list responses from XHR as a fallback.
   const PageXHR = pageWin.XMLHttpRequest;
   if (typeof PageXHR === 'function' && PageXHR.prototype) {
     const originalSetHeader = PageXHR.prototype.setRequestHeader;
@@ -302,6 +335,33 @@
           if (String(name).toLowerCase() === 'authorization') captureAuth(value);
         } catch (e) {}
         return originalSetHeader.apply(this, arguments);
+      };
+    }
+    const originalOpen = PageXHR.prototype.open;
+    if (typeof originalOpen === 'function') {
+      PageXHR.prototype.open = function (method, url) {
+        try {
+          this.__mrUrl = String(url || '');
+        } catch (e) {}
+        return originalOpen.apply(this, arguments);
+      };
+    }
+    const originalSend = PageXHR.prototype.send;
+    if (typeof originalSend === 'function') {
+      PageXHR.prototype.send = function () {
+        try {
+          const url = this.__mrUrl || '';
+          if (url.indexOf('player_records') !== -1 || url.indexOf('games_by_id') !== -1) {
+            this.addEventListener('load', () => {
+              try {
+                if (this.responseType === 'json') collectFromJson(this.response);
+                else if (!this.responseType || this.responseType === 'text')
+                  collectFromJson(JSON.parse(this.responseText));
+              } catch (e) {}
+            });
+          }
+        } catch (e) {}
+        return originalSend.apply(this, arguments);
       };
     }
   }
@@ -441,6 +501,7 @@
       'background:#3a4357;color:#dbe4f5;border:0;border-radius:5px;padding:4px 8px;cursor:pointer;';
     clear.onclick = () => {
       uuids = [];
+      for (const k of Object.keys(startTimes)) delete startTimes[k];
       save();
       updatePanel();
     };

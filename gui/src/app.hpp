@@ -136,6 +136,7 @@ private:
     void finish_review(bool success, const std::string &error);
     void set_running(bool running);
     void show_error(const std::string &text);
+    void show_warning(const std::string &text);
     std::string tail_log() const;
     void update_progress_line(const std::string &line);
     void start_progress_timer();
@@ -291,6 +292,7 @@ private:
     size_t majsoul_total_ = 0;
     size_t majsoul_skipped_ = 0;
     std::string majsoul_error_;
+    std::string majsoul_warning_;
     std::string majsoul_status_;
     guint majsoul_timer_ = 0;
     gint64 majsoul_start_us_ = 0;

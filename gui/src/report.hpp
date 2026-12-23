@@ -9,6 +9,7 @@
 struct Move {
     std::string type;
     int actor = -1;
+    int target = -1;
     std::string pai;
     bool tsumogiri = false;
 };

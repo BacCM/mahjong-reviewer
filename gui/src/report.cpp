@@ -31,6 +31,8 @@ void parse_move(const json &j, Move &m) {
     m.pai = str_or(j, "pai");
     auto a = j.find("actor");
     if (a != j.end() && a->is_number()) m.actor = a->get<int>();
+    auto tgt = j.find("target");
+    if (tgt != j.end() && tgt->is_number()) m.target = tgt->get<int>();
     auto t = j.find("tsumogiri");
     if (t != j.end() && t->is_boolean()) m.tsumogiri = t->get<bool>();
 }
@@ -113,7 +115,8 @@ std::string acceptance_text(const std::string &a) {
 }
 
 bool same_move(const Move &a, const Move &b) {
-    return a.type == b.type && a.pai == b.pai && a.tsumogiri == b.tsumogiri;
+    return a.type == b.type && a.target == b.target && a.pai == b.pai &&
+           a.tsumogiri == b.tsumogiri;
 }
 
 bool moves_equal(const std::vector<Move> &a, const std::vector<Move> &b) {
@@ -237,7 +240,11 @@ std::string move_label(const Move &m) {
     if (m.type == "daiminkan") return "дайминкан";
     if (m.type == "ankan") return "анкан";
     if (m.type == "kakan") return "какан";
-    if (m.type == "hora") return "хора";
+    if (m.type == "hora") {
+        if (m.target >= 0 && m.actor >= 0)
+            return m.target == m.actor ? "цумо" : "рон";
+        return "хора";
+    }
     if (m.type == "tsumo") return "цумо";
     if (m.type == "ryukyoku") return "рюкёку";
     return m.type;

@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 static JSON_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -304,6 +305,46 @@ fn read_device(device_arg: Option<&str>) -> Result<String, String> {
     ))
 }
 
+fn emit_warning(msg: &str) {
+    if JSON_MODE.load(Ordering::Relaxed) {
+        emit_json(json!({"event":"warning","message":msg}));
+    } else {
+        eprintln!("[warning] {msg}");
+    }
+}
+
+fn append_uuids_from_file(
+    path: &Path,
+    limit: Option<usize>,
+    uuids: &mut Vec<String>,
+) -> usize {
+    let Ok(text) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let before = uuids.len();
+    for line in text.lines() {
+        if let Some(limit) = limit {
+            if uuids.len() - before >= limit {
+                break;
+            }
+        }
+        if let Some(u) = extract_uuid(line) {
+            if !uuids.iter().any(|x| x == &u) {
+                uuids.push(u);
+            }
+        }
+    }
+    uuids.len() - before
+}
+
+fn file_age_minutes(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    SystemTime::now()
+        .duration_since(modified)
+        .ok()
+        .map(|d| d.as_secs() / 60)
+}
+
 fn extract_uuid(input: &str) -> Option<String> {
     let s = input.trim();
     if s.is_empty() {
@@ -496,35 +537,63 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
             }
             Err(e) if e.contains("429") || e.contains("CAP-токен") => {
                 let explicit = !uuids.is_empty();
-                let mut msg = String::new();
-                if !explicit {
-                    let fallback_path = home_root().join("downloads").join("links.txt");
-                    if let Ok(text) = fs::read_to_string(&fallback_path) {
-                        for line in text.lines() {
-                            if let Some(u) = extract_uuid(line) {
-                                if !uuids.iter().any(|x| x == &u) {
-                                    uuids.push(u);
-                                }
-                            }
-                        }
-                        if !uuids.is_empty() {
-                            msg = format!(
-                                "amae-koromo требует CAP-токен (HTTP 429); использован {} ({} ссылок)",
-                                fallback_path.display(),
-                                uuids.len()
-                            );
-                        }
-                    }
-                } else {
-                    msg = format!(
+                if explicit {
+                    emit_warning(&format!(
                         "amae-koromo требует CAP-токен (HTTP 429); используются указанные ссылки ({})",
                         uuids.len()
-                    );
+                    ));
+                } else {
+                    let downloads = home_root().join("downloads");
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut stale_warning: Option<String> = None;
+
+                    let games_path = downloads.join("amae-games.txt");
+                    let from_games =
+                        append_uuids_from_file(&games_path, Some(count.max(1)), &mut uuids);
+                    if from_games > 0 {
+                        let age = file_age_minutes(&games_path).unwrap_or(0);
+                        if age >= 15 {
+                            parts.push(format!(
+                                "{} ({} игр, обновлён {} мин назад)",
+                                games_path.display(),
+                                from_games,
+                                age
+                            ));
+                            stale_warning = Some(format!(
+                                "Список {} устарел (обновлён {} мин назад). Новые игры могли не попасть: откройте страницу amae-koromo с обновлённым userscript, чтобы обновить список.",
+                                games_path.display(),
+                                age
+                            ));
+                        } else {
+                            parts.push(format!(
+                                "{} ({} игр)",
+                                games_path.display(),
+                                from_games
+                            ));
+                        }
+                    }
+
+                    let links_path = downloads.join("links.txt");
+                    let from_links = append_uuids_from_file(&links_path, None, &mut uuids);
+                    if from_links > 0 {
+                        parts.push(format!(
+                            "{} ({} ссылок)",
+                            links_path.display(),
+                            from_links
+                        ));
+                    }
+
+                    if parts.is_empty() {
+                        return Err(e);
+                    }
+                    emit_warning(&format!(
+                        "amae-koromo требует CAP-токен (HTTP 429); использован резервный список: {}",
+                        parts.join(" + ")
+                    ));
+                    if let Some(w) = stale_warning {
+                        emit_warning(&w);
+                    }
                 }
-                if msg.is_empty() {
-                    return Err(e);
-                }
-                log_stage("amae", &msg);
             }
             Err(e) => return Err(e),
         }
