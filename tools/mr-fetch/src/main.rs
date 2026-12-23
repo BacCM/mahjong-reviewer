@@ -203,7 +203,7 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
         pages += 1;
         log_stage("amae", &format!("Страница {pages}…"));
         let path = format!(
-            "/api/v2/pl4/player_records/{player_id}/{end_ms}/{earliest_ms}?limit=100&mode=8.9.11.12.15.16&descending=true"
+            "/api/v2/pl4/player_records/{player_id}/{end_ms}/{earliest_ms}?limit=100&mode=8.9.11.12.15.16.501.502&descending=true"
         );
         let mut headers: Vec<(&str, String)> = vec![
             ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".into()),
