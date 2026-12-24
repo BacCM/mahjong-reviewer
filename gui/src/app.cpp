@@ -703,7 +703,7 @@ void App::build_overview_page() {
     gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(kpi_flow), 8);
     gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(kpi_flow), 8);
     static const char *kpi_titles[] = {
-        "Игр всего", "Среднее место", "Победы",        "Проигрыши (рон)",
+        "Игр всего", "Среднее место", "Победы", "Набросы",
         "Риичи",     "Взятия",       "Match%"};
     for (const char *kt : kpi_titles) {
         GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
@@ -755,7 +755,7 @@ void App::build_overview_page() {
 
     GtkWidget *note = gtk_label_new(
         "Учитываются только полные игры: частичные разборы -k и игры без лога "
-        "не входят. «Заход» — рон в игрока.");
+        "не входят. Наброс — тайл, с которого соперник выиграл роном.");
     gtk_label_set_line_wrap(GTK_LABEL(note), TRUE);
     gtk_label_set_xalign(GTK_LABEL(note), 0.0);
     gtk_style_context_add_class(gtk_widget_get_style_context(note),
@@ -2478,6 +2478,8 @@ void App::load_overview() {
     int parsed = ov.value("games_parsed", 0);
     int hands = ov.value("hands", 0);
     int wins = ov.value("hand_wins", 0);
+    int wins_tsumo = ov.value("wins_tsumo", 0);
+    int wins_ron = ov.value("wins_ron", 0);
     int dealins = ov.value("hand_dealins", 0);
     int draws = ov.value("hand_draws", 0);
     int other_wins = ov.value("hand_other_wins", 0);
@@ -2522,11 +2524,9 @@ void App::load_overview() {
         set_kpi(1, "—", "нет игр");
     }
     if (hands > 0) {
-        set_kpi(2, std::to_string(wins), [&] {
-            std::snprintf(buf, sizeof(buf), "%.1f%% раздач",
-                          pct(wins, hands));
-            return std::string(buf);
-        }());
+        set_kpi(2, std::to_string(wins),
+                std::to_string(wins_tsumo) + " цумо · " +
+                    std::to_string(wins_ron) + " рон");
         set_kpi(3, std::to_string(dealins), [&] {
             std::snprintf(buf, sizeof(buf), "%.1f%% раздач",
                           pct(dealins, hands));
@@ -2574,13 +2574,16 @@ void App::load_overview() {
                 {"4-е", place[3], 0.75, 0.28, 0.23}});
 
     if (hands > 0)
-        std::snprintf(buf, sizeof(buf), "Победы %.1f%% · заходы %.1f%%",
-                      pct(wins, hands), pct(dealins, hands));
+        std::snprintf(buf, sizeof(buf),
+                      "Цумо %.1f%% · рон %.1f%% · наброс %.1f%%",
+                      pct(wins_tsumo, hands), pct(wins_ron, hands),
+                      pct(dealins, hands));
     else
         std::snprintf(buf, sizeof(buf), "нет данных");
     make_donut(1, "Исходы раздач", std::to_string(hands), "раздач", buf,
-               {{"Своя победа", wins, 0.18, 0.49, 0.36},
-                {"Заход", dealins, 0.75, 0.28, 0.23},
+               {{"Победа цумо", wins_tsumo, 0.18, 0.49, 0.36},
+                {"Победа рон", wins_ron, 0.23, 0.47, 0.71},
+                {"Наброс", dealins, 0.75, 0.28, 0.23},
                 {"Ничья", draws, 0.55, 0.53, 0.48},
                 {"Чужая победа", other_wins, 0.42, 0.49, 0.58}});
 
@@ -2603,8 +2606,8 @@ void App::load_overview() {
                       pct(deals_open, dealins));
     else
         std::snprintf(buf, sizeof(buf), "нет данных");
-    make_donut(3, "Проигрыши: рука соперника", std::to_string(dealins),
-               "заходов", buf,
+    make_donut(3, "Набросы: рука соперника", std::to_string(dealins),
+               "набросов", buf,
                {{"Риичи", deals_riichi, 0.75, 0.28, 0.23},
                 {"Даматен", deals_damaten, 0.84, 0.61, 0.17},
                 {"Открытая", deals_open, 0.48, 0.38, 0.66}});

@@ -530,6 +530,8 @@ struct OverviewStats {
     hand_dealins: i64,
     hand_draws: i64,
     hand_other_wins: i64,
+    wins_tsumo: i64,
+    wins_ron: i64,
     wins_riichi: i64,
     wins_damaten: i64,
     wins_open: i64,
@@ -572,8 +574,15 @@ fn finish_overview_hand(st: &OverviewHand, p: usize, ov: &mut OverviewStats) {
     if st.open[p] {
         ov.call_hands += 1;
     }
-    if st.horas.iter().any(|&(actor, _)| actor as usize == p) {
+    if let Some(&(actor, target)) =
+        st.horas.iter().find(|&&(actor, _)| actor as usize == p)
+    {
         ov.hand_wins += 1;
+        if actor == target {
+            ov.wins_tsumo += 1;
+        } else {
+            ov.wins_ron += 1;
+        }
         if st.riichi[p] {
             ov.wins_riichi += 1;
         } else if st.open[p] {
@@ -2016,6 +2025,8 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         "hand_dealins": overview.hand_dealins,
         "hand_draws": overview.hand_draws,
         "hand_other_wins": overview.hand_other_wins,
+        "wins_tsumo": overview.wins_tsumo,
+        "wins_ron": overview.wins_ron,
         "wins_riichi": overview.wins_riichi,
         "wins_damaten": overview.wins_damaten,
         "wins_open": overview.wins_open,
