@@ -4746,16 +4746,39 @@ void App::open_majsoul_dialog() {
     gtk_widget_destroy(dialog);
 }
 
+void App::append_majsoul_log(const std::string &line) {
+    std::string dir = app_home() + "/downloads";
+    g_mkdir_with_parents(dir.c_str(), 0700);
+    std::ofstream f(dir + "/last-fetch.log",
+                    std::ios::app | std::ios::binary);
+    if (f) f << line << "\n";
+}
+
 void App::start_majsoul_fetch(const std::vector<std::string> &links,
                               const std::string &amae_player, int depth,
                               const std::string &amae_token) {
-    if (majsoul_proc_ || batch_proc_) return;
+    if (majsoul_proc_ || batch_proc_) {
+        show_error("Дождитесь завершения текущего разбора или скачивания.");
+        return;
+    }
     std::string cli = default_mr_fetch();
     if (!exists(cli)) {
         show_error("Не найден mr-fetch. Соберите tools/mr-fetch.");
         return;
     }
     int limit = depth > 0 ? depth : 20;
+    {
+        std::string dir = app_home() + "/downloads";
+        g_mkdir_with_parents(dir.c_str(), 0700);
+        std::ofstream f(dir + "/last-fetch.log",
+                        std::ios::trunc | std::ios::binary);
+        if (f) {
+            f << "START amae_player=" << amae_player
+              << " count=" << limit << " links=" << links.size()
+              << " token=" << (amae_token.empty() ? "file/env" : "dialog")
+              << "\n";
+        }
+    }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
     if (!amae_player.empty()) {
         args.push_back("--amae-player");
@@ -4790,6 +4813,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     }
     majsoul_added_ = 0;
     majsoul_skipped_ = 0;
+    majsoul_failed_ = 0;
     majsoul_error_.clear();
     majsoul_warning_.clear();
     majsoul_proc_done_ = false;
@@ -4843,6 +4867,7 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
     }
     std::string text = line;
     g_free(line);
+    self->append_majsoul_log(text);
     nlohmann::json ev;
     try {
         ev = nlohmann::json::parse(text);
@@ -4900,10 +4925,7 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
     } else if (event == "skipped") {
         std::string path = ev.value("file", "");
         int rounds = ev.value("rounds", 0);
-        if (!path.empty()) {
-            self->append_batch_row(path);
-            self->majsoul_skipped_++;
-        }
+        if (!path.empty()) self->majsoul_skipped_++;
         std::string msg = "Уже скачан: " + base_name(path) + " (" +
                           std::to_string(rounds) + " раздач)";
         self->batch_log_append(msg);
@@ -4921,17 +4943,23 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         }
     } else if (event == "error") {
         std::string e = ev.value("error", "");
-        if (self->majsoul_error_.empty()) self->majsoul_error_ = e;
-        self->batch_log_append("Ошибка: " + e);
+        std::string uuid = ev.value("uuid", "");
+        if (self->majsoul_error_.empty())
+            self->majsoul_error_ = uuid.empty() ? e : (uuid + ": " + e);
+        self->majsoul_failed_++;
+        self->batch_log_append("Ошибка: " +
+                               (uuid.empty() ? e : (uuid + ": " + e)));
         set_status("Ошибка скачивания");
         dbg("majsoul fetch error: " + e);
     } else if (event == "summary") {
         int saved = ev.value("saved", 0);
         int skipped = ev.value("skipped", 0);
         int errors = ev.value("errors", 0);
-        std::string msg = "Готово: скачано " + std::to_string(saved) +
-                          ", уже было " + std::to_string(skipped) +
-                          (errors > 0 ? ", ошибок " + std::to_string(errors) : "");
+        self->majsoul_failed_ = (size_t)errors;
+        std::string msg = "Итог: найдено " + std::to_string(self->majsoul_total_) +
+                          " · уже было " + std::to_string(skipped) +
+                          " · скачано " + std::to_string(saved) +
+                          " · ошибок " + std::to_string(errors);
         self->batch_log_append(msg);
         set_status(msg);
     }
@@ -4986,8 +5014,21 @@ void App::maybe_finish_majsoul() {
     if (batch_label_ && !majsoul_status_.empty())
         gtk_label_set_text(GTK_LABEL(batch_label_), majsoul_status_.c_str());
     batch_refresh_progress();
-    if (majsoul_added_ + majsoul_skipped_ == 0 && !majsoul_error_.empty()) {
-        std::string err = majsoul_error_;
+    std::string log_path = app_home() + "/downloads/last-fetch.log";
+    {
+        std::ostringstream end;
+        end << "END total=" << majsoul_total_ << " skipped=" << majsoul_skipped_
+            << " added=" << majsoul_added_ << " failed=" << majsoul_failed_;
+        append_majsoul_log(end.str());
+    }
+    std::ostringstream counts;
+    counts << "Найдено: " << majsoul_total_
+           << " · уже было: " << majsoul_skipped_
+           << " · скачано: " << majsoul_added_
+           << " · ошибок: " << majsoul_failed_;
+    if (majsoul_added_ == 0 && (majsoul_failed_ > 0 || !majsoul_error_.empty())) {
+        std::string err = majsoul_error_.empty() ? "не удалось сохранить новые игры"
+                                                  : majsoul_error_;
         if (err.find("10060") != std::string::npos ||
             err.find("407") != std::string::npos ||
             err.find("connect") != std::string::npos ||
@@ -4995,10 +5036,11 @@ void App::maybe_finish_majsoul() {
             err += "\n\nПроверьте прокси в Настройках (Настройки → Прокси) "
                    "или в файле proxy.txt.";
         }
-        show_error("Не удалось скачать игры:\n\n" + err);
+        show_error("Новые игры не скачаны.\n\n" + counts.str() + "\n\n" + err +
+                   "\n\nЖурнал: " + log_path);
         return;
     }
-    if (majsoul_added_ + majsoul_skipped_ > 0) {
+    if (majsoul_added_ > 0) {
         g_timeout_add(
             250,
             [](gpointer p) -> gboolean {
@@ -5007,6 +5049,12 @@ void App::maybe_finish_majsoul() {
                 return G_SOURCE_REMOVE;
             },
             this);
+    }
+    if (majsoul_failed_ > 0) {
+        std::string extra = "Не удалось скачать игр: " +
+                            std::to_string(majsoul_failed_) + "\nЖурнал: " + log_path;
+        if (majsoul_warning_.empty()) majsoul_warning_ = extra;
+        else majsoul_warning_ += "\n" + extra;
     }
     if (!majsoul_warning_.empty()) {
         g_timeout_add(

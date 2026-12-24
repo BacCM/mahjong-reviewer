@@ -739,14 +739,27 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         }
         let (head, body) = match gw.as_mut().unwrap().fetch_game_record(uuid) {
             Ok(v) => v,
-            Err(e) => {
-                failures += 1;
-                if json_mode {
-                    emit_json(json!({"event":"error","uuid": uuid, "error": e}));
-                } else {
-                    eprintln!("{uuid}: {e}");
+            Err(first_err) => {
+                log_stage("retry", &format!("Повтор загрузки {uuid} через 1.2 с…"));
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                gw = None;
+                let token = read_token(token_arg.as_deref())?;
+                let uid = read_uid(uid_arg.as_deref())?;
+                let device = read_device(device_arg.as_deref())?;
+                gw = Some(login_gateway(&token, &uid, &device)?);
+                match gw.as_mut().unwrap().fetch_game_record(uuid) {
+                    Ok(v) => v,
+                    Err(second_err) => {
+                        failures += 1;
+                        let e = format!("{second_err} (повтор: {first_err})");
+                        if json_mode {
+                            emit_json(json!({"event":"error","uuid": uuid, "error": e}));
+                        } else {
+                            eprintln!("{uuid}: {e}");
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
         };
         log_stage("convert", "Конвертация в tenhou.net/6…");

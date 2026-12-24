@@ -207,6 +207,7 @@ private:
     static void on_majsoul_stdout(GObject *, GAsyncResult *, gpointer);
     static void on_majsoul_wait(GObject *, GAsyncResult *, gpointer);
     void maybe_finish_majsoul();
+    void append_majsoul_log(const std::string &line);
     static gboolean on_majsoul_timer(gpointer);
     static void on_batch_start(GtkButton *, gpointer);
     static void on_batch_stop(GtkButton *, gpointer);
@@ -357,6 +358,7 @@ private:
     size_t majsoul_added_ = 0;
     size_t majsoul_total_ = 0;
     size_t majsoul_skipped_ = 0;
+    size_t majsoul_failed_ = 0;
     std::string majsoul_error_;
     std::string majsoul_warning_;
     std::string majsoul_status_;
