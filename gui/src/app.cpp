@@ -2917,11 +2917,15 @@ gboolean App::on_overview_donut_draw(GtkWidget *widget, cairo_t *cr,
     cairo_show_text(cr, d.title.c_str());
 
     const double content_top = 40.0, content_bottom = h - 14.0;
-    const double cx = std::clamp(w * 0.22, 78.0, 112.0);
     const double cy = (content_top + content_bottom) / 2.0;
     const double R =
-        std::min(58.0, std::min(cx - 14.0, (content_bottom - content_top) / 2.0 - 4.0));
+        std::min(58.0, (content_bottom - content_top) / 2.0 - 4.0);
     const double r = R * 0.64;
+    const double legend_w =
+        std::clamp(w - 2.0 * R - 18.0 - 32.0, 120.0, 190.0);
+    const double group_w = 2.0 * R + 18.0 + legend_w;
+    const double group_left = std::max(16.0, (w - group_w) / 2.0);
+    const double cx = group_left + R;
     int total = 0, nz = 0;
     for (const auto &s : d.segments) {
         total += s.count;
@@ -2975,7 +2979,8 @@ gboolean App::on_overview_donut_draw(GtkWidget *widget, cairo_t *cr,
         overview_text_centered(cr, d.center_label, cx, cy + 19.0);
     }
 
-    double lx = cx + R + 18.0;
+    const double lx = cx + R + 18.0;
+    const double legend_right = lx + legend_w;
     const double row_h = 21.0;
     double first_baseline = cy - nz * row_h / 2.0 + 15.0;
     for (int i = 0, row = 0; i < (int)d.segments.size(); i++) {
@@ -2994,7 +2999,7 @@ gboolean App::on_overview_donut_draw(GtkWidget *widget, cairo_t *cr,
         cairo_set_font_size(cr, 10.0);
         cairo_text_extents_t sext;
         cairo_text_extents(cr, stats, &sext);
-        double sx = w - 16.0 - sext.width;
+        double sx = legend_right - sext.width;
         cairo_set_source_rgb(cr, 0.45, 0.43, 0.39);
         cairo_move_to(cr, sx, baseline);
         cairo_show_text(cr, stats);
