@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 serde_json = "1"
 sha2 = "0.10"
+convlog = { path = "../../third_party/mjai-reviewer/convlog" }

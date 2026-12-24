@@ -9,7 +9,21 @@
 
 #include "report.hpp"
 
-enum class BackTarget { Home, Stats, Library, Batch };
+enum class BackTarget { Overview, Stats, Library, Import };
+
+struct OverviewSegment {
+    std::string label;
+    int count = 0;
+    double r = 0.0, g = 0.0, b = 0.0;
+};
+
+struct OverviewDonut {
+    std::string title;
+    std::string center_value;
+    std::string center_label;
+    std::string caption;
+    std::vector<OverviewSegment> segments;
+};
 
 struct StatsChartBar {
     std::string label;
@@ -84,7 +98,7 @@ private:
     void switch_tab(const std::string &name);
     void sync_tab_for_back_target();
     void show_subbar();
-    void build_start_page();
+    void build_overview_page();
     void build_prepare_page();
     void build_progress_page();
     void build_batch_page();
@@ -96,7 +110,7 @@ private:
     void save_settings();
     void open_settings_dialog();
 
-    void show_start();
+    void show_overview();
     void show_prepare();
     void show_progress();
     void show_report();
@@ -114,15 +128,15 @@ private:
     void open_log_file(const std::string &path, int forced_player = -1,
                        const std::string &note = "",
                        const std::string &recent_path = "",
-                       BackTarget origin = BackTarget::Home);
+                       BackTarget origin = BackTarget::Import);
     void open_report_file(const std::string &path,
-                          BackTarget origin = BackTarget::Home);
+                          BackTarget origin = BackTarget::Import);
     void open_any_file(const std::string &path,
-                       BackTarget origin = BackTarget::Home);
+                       BackTarget origin = BackTarget::Import);
     void handle_html_file(const std::string &path,
-                          BackTarget origin = BackTarget::Home);
+                          BackTarget origin = BackTarget::Import);
     void handle_mjai_file(const std::string &path,
-                          BackTarget origin = BackTarget::Home);
+                          BackTarget origin = BackTarget::Import);
     void batch_add_paths(const std::vector<std::string> &paths, bool recursive);
     void batch_start();
     void batch_stop();
@@ -135,6 +149,8 @@ private:
     void start_majsoul_fetch(const std::vector<std::string> &links,
                              const std::string &amae_player, int depth,
                              const std::string &amae_token);
+    void load_overview();
+    bool run_stats_json(std::string &out, std::string &err);
     void load_stats();
     void sync_stats_chart_controls();
     void adopt_report();
@@ -198,6 +214,8 @@ private:
     static void on_open_batch(GtkButton *, gpointer);
     static void on_open_stats(GtkButton *, gpointer);
     static void on_open_library(GtkButton *, gpointer);
+    static void on_overview_refresh(GtkButton *, gpointer);
+    static gboolean on_overview_donut_draw(GtkWidget *, cairo_t *, gpointer);
     static void on_stats_refresh(GtkButton *, gpointer);
     static void on_stats_metric_toggled(GtkToggleButton *, gpointer);
     static void on_stats_scope_toggled(GtkToggleButton *, gpointer);
@@ -230,7 +248,7 @@ private:
     GtkWidget *stack_ = nullptr;
     GtkWidget *topbar_ = nullptr;
     GtkWidget *tabbar_ = nullptr;
-    GtkWidget *tab_start_ = nullptr;
+    GtkWidget *tab_overview_ = nullptr;
     GtkWidget *tab_library_ = nullptr;
     GtkWidget *tab_stats_ = nullptr;
     GtkWidget *tab_batch_ = nullptr;
@@ -239,7 +257,12 @@ private:
     GtkWidget *top_title_ = nullptr;
     GtkWidget *settings_button_ = nullptr;
 
-    GtkWidget *start_page_ = nullptr;
+    GtkWidget *overview_page_ = nullptr;
+    GtkWidget *overview_subtitle_ = nullptr;
+    std::vector<GtkWidget *> overview_kpi_values_;
+    std::vector<GtkWidget *> overview_kpi_subs_;
+    std::array<OverviewDonut, 4> overview_donuts_;
+    std::array<GtkWidget *, 4> overview_donut_areas_{};
     GtkWidget *recent_box_ = nullptr;
     GtkWidget *drop_label_ = nullptr;
 
@@ -287,7 +310,7 @@ private:
         {true, false, false}, {true, true, true}, {true, false, true},
         {true, false, true},   {true, false, true}, {true, false, true}};
     bool stats_syncing_charts_ = false;
-    BackTarget back_target_ = BackTarget::Home;
+    BackTarget back_target_ = BackTarget::Import;
     GtkWidget *library_page_ = nullptr;
     GtkWidget *library_summary_ = nullptr;
     GtkWidget *library_view_ = nullptr;

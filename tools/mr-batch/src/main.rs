@@ -1,3 +1,5 @@
+use convlog::tenhou::Log as TenhouLog;
+use convlog::Event as LogEvent;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -518,6 +520,147 @@ fn game_place(v: &Value, logs_dir: &Path) -> Value {
         },
         Err(_) => Value::Null,
     }
+}
+
+#[derive(Default)]
+struct OverviewStats {
+    games_parsed: i64,
+    hands: i64,
+    hand_wins: i64,
+    hand_dealins: i64,
+    hand_draws: i64,
+    hand_other_wins: i64,
+    wins_riichi: i64,
+    wins_damaten: i64,
+    wins_open: i64,
+    deals_riichi: i64,
+    deals_damaten: i64,
+    deals_open: i64,
+    riichi_hands: i64,
+    call_hands: i64,
+}
+
+#[derive(Clone)]
+struct OverviewHand {
+    active: bool,
+    riichi: [bool; 4],
+    open: [bool; 4],
+    horas: Vec<(u8, u8)>,
+    draw: bool,
+}
+
+impl Default for OverviewHand {
+    fn default() -> Self {
+        Self {
+            active: false,
+            riichi: [false; 4],
+            open: [false; 4],
+            horas: Vec::new(),
+            draw: false,
+        }
+    }
+}
+
+fn finish_overview_hand(st: &OverviewHand, p: usize, ov: &mut OverviewStats) {
+    if !st.active {
+        return;
+    }
+    ov.hands += 1;
+    if st.riichi[p] {
+        ov.riichi_hands += 1;
+    }
+    if st.open[p] {
+        ov.call_hands += 1;
+    }
+    if st.horas.iter().any(|&(actor, _)| actor as usize == p) {
+        ov.hand_wins += 1;
+        if st.riichi[p] {
+            ov.wins_riichi += 1;
+        } else if st.open[p] {
+            ov.wins_open += 1;
+        } else {
+            ov.wins_damaten += 1;
+        }
+        return;
+    }
+    let winners: Vec<u8> = st
+        .horas
+        .iter()
+        .filter(|&&(actor, target)| actor as usize != p && target as usize == p)
+        .map(|&(actor, _)| actor)
+        .collect();
+    if !winners.is_empty() {
+        ov.hand_dealins += 1;
+        let any_riichi = winners.iter().any(|&a| st.riichi[a as usize]);
+        let any_open = winners.iter().any(|&a| st.open[a as usize]);
+        if any_riichi {
+            ov.deals_riichi += 1;
+        } else if any_open {
+            ov.deals_open += 1;
+        } else {
+            ov.deals_damaten += 1;
+        }
+    } else if !st.horas.is_empty() {
+        ov.hand_other_wins += 1;
+    } else if st.draw {
+        ov.hand_draws += 1;
+    }
+}
+
+fn overview_for_log(log_text: &str, player: u8, ov: &mut OverviewStats) {
+    let Ok(log) = TenhouLog::from_json_str(log_text) else {
+        return;
+    };
+    let Ok(events) = convlog::tenhou_to_mjai(&log) else {
+        return;
+    };
+    if !events
+        .iter()
+        .any(|e| matches!(e, LogEvent::StartKyoku { .. }))
+    {
+        return;
+    }
+    let p = player as usize;
+    if p >= 4 {
+        return;
+    }
+    ov.games_parsed += 1;
+    let mut st = OverviewHand::default();
+    for ev in &events {
+        match ev {
+            LogEvent::StartKyoku { .. } => {
+                finish_overview_hand(&st, p, ov);
+                st = OverviewHand { active: true, ..OverviewHand::default() };
+            }
+            LogEvent::ReachAccepted { actor } => {
+                let a = *actor as usize;
+                if a < 4 {
+                    st.riichi[a] = true;
+                }
+            }
+            LogEvent::Chi { actor, .. }
+            | LogEvent::Pon { actor, .. }
+            | LogEvent::Daiminkan { actor, .. }
+            | LogEvent::Kakan { actor, .. } => {
+                let a = *actor as usize;
+                if a < 4 {
+                    st.open[a] = true;
+                }
+            }
+            LogEvent::Hora { actor, target, .. } => {
+                st.horas.push((*actor, *target));
+            }
+            LogEvent::Ryukyoku { .. } => {
+                st.draw = true;
+            }
+            LogEvent::EndKyoku => {
+                finish_overview_hand(&st, p, ov);
+                st.active = false;
+            }
+            _ => {}
+        }
+    }
+    finish_overview_hand(&st, p, ov);
 }
 
 fn names_of(log: &Value) -> Vec<String> {    log.get("name")
@@ -1753,14 +1896,24 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut place_counts = [0i64; 4];
     let mut place_sum = 0i64;
     let mut place_games = 0i64;
+    let mut overview = OverviewStats::default();
     let mut game_errors: Vec<i64> = Vec::with_capacity(games.len());
     for g in &games {
         total_games += 1;
-        if let Some(p) = game_place(g, &logs_dir).as_u64() {
-            if (1..=4).contains(&p) {
-                place_counts[(p - 1) as usize] += 1;
-                place_sum += p as i64;
-                place_games += 1;
+        let player_id = g["player"]["id"].as_u64();
+        if let Some(pid) = player_id {
+            let log_path = resolve_game_log_path(g, &logs_dir);
+            if let Ok(log_text) = fs::read_to_string(&log_path) {
+                if let Ok(log) = serde_json::from_str::<Value>(&log_text) {
+                    if let Some(p) = final_place(&log, pid as u8) {
+                        if (1..=4).contains(&p) {
+                            place_counts[p - 1] += 1;
+                            place_sum += p as i64;
+                            place_games += 1;
+                        }
+                    }
+                }
+                overview_for_log(&log_text, pid as u8, &mut overview);
             }
         }
         let s = &g["summary"];
@@ -1856,6 +2009,24 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         "place_avg": round3(if place_games > 0 { place_sum as f64 / place_games as f64 } else { 0.0 }),
         "place_counts": place_counts,
     });
+    let overview_json = json!({
+        "games_parsed": overview.games_parsed,
+        "hands": overview.hands,
+        "hand_wins": overview.hand_wins,
+        "hand_dealins": overview.hand_dealins,
+        "hand_draws": overview.hand_draws,
+        "hand_other_wins": overview.hand_other_wins,
+        "wins_riichi": overview.wins_riichi,
+        "wins_damaten": overview.wins_damaten,
+        "wins_open": overview.wins_open,
+        "deals_riichi": overview.deals_riichi,
+        "deals_damaten": overview.deals_damaten,
+        "deals_open": overview.deals_open,
+        "riichi_hands": overview.riichi_hands,
+        "call_hands": overview.call_hands,
+        "place_avg": round3(if place_games > 0 { place_sum as f64 / place_games as f64 } else { 0.0 }),
+        "place_counts": place_counts,
+    });
     if json_mode {
         let light: Vec<Value> = games
             .iter()
@@ -1880,7 +2051,7 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             })
             .collect();
         println!("{}", serde_json::to_string(&json!({
-            "summary": summary, "games": light,
+            "summary": summary, "overview": overview_json, "games": light,
             "by_kyoku": by_kyoku_json, "by_junme": by_junme_json,
             "by_moves": by_moves_json, "by_seat": by_seats_json,
             "by_rule": by_rules_json
