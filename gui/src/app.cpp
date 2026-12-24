@@ -4755,43 +4755,11 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
         show_error("Не найден mr-fetch. Соберите tools/mr-fetch.");
         return;
     }
-    std::vector<std::string> effective_links = links;
-    std::string effective_amae = amae_player;
     int limit = depth > 0 ? depth : 20;
-    std::string list_warning;
-    if (effective_links.empty() && !amae_player.empty()) {
-        std::string games_path = app_home() + "/downloads/amae-games.txt";
-        GStatBuf st;
-        gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-        bool have_file = g_stat(games_path.c_str(), &st) == 0;
-        if (have_file) {
-            std::ifstream gf(games_path);
-            std::string line;
-            while ((int)effective_links.size() < limit &&
-                   std::getline(gf, line)) {
-                std::string t = trimmed(line);
-                if (!t.empty()) effective_links.push_back(t);
-            }
-            if (!effective_links.empty()) {
-                effective_amae.clear();
-                gint64 age_min = now > (gint64)st.st_mtime
-                                     ? (now - (gint64)st.st_mtime) / 60
-                                     : 0;
-                if (age_min >= 15) {
-                    list_warning =
-                        "Список amae-games.txt устарел (обновлён " +
-                        std::to_string(age_min) +
-                        " мин назад). Новые игры могли не попасть: откройте "
-                        "страницу amae-koromo с userscript 1.4.0, чтобы "
-                        "обновить список.";
-                }
-            }
-        }
-    }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
-    if (!effective_amae.empty()) {
+    if (!amae_player.empty()) {
         args.push_back("--amae-player");
-        args.push_back(effective_amae);
+        args.push_back(amae_player);
         args.push_back("--count");
         args.push_back(std::to_string(limit));
     }
@@ -4799,7 +4767,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
         args.push_back("--amae-token");
         args.push_back(amae_token);
     }
-    for (const auto &l : effective_links) args.push_back(l);
+    for (const auto &l : links) args.push_back(l);
     std::vector<const char *> argv;
     for (const auto &a : args) argv.push_back(a.c_str());
     argv.push_back(nullptr);
@@ -4823,24 +4791,20 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     majsoul_added_ = 0;
     majsoul_skipped_ = 0;
     majsoul_error_.clear();
-    majsoul_warning_ = list_warning;
+    majsoul_warning_.clear();
     majsoul_proc_done_ = false;
     majsoul_stream_done_ = false;
     majsoul_finished_ = false;
     majsoul_status_ = "Скачивание из Mahjong Soul…";
     majsoul_start_us_ = g_get_monotonic_time();
-    majsoul_total_ =
-        !effective_links.empty() ? effective_links.size() : (size_t)limit;
+    majsoul_total_ = !amae_player.empty() ? (size_t)limit : links.size();
     gtk_widget_set_sensitive(batch_start_button_, FALSE);
     gtk_widget_set_sensitive(batch_stop_button_, TRUE);
     if (batch_majsoul_button_) gtk_widget_set_sensitive(batch_majsoul_button_, FALSE);
     batch_log_clear();
-    if (!list_warning.empty()) batch_log_append("Предупреждение: " + list_warning);
-    if (!effective_amae.empty())
-        batch_log_append("Запуск mr-fetch (amae ID " + effective_amae + ")…");
-    else if (!effective_links.empty() && links.empty())
-        batch_log_append("Запуск mr-fetch (список amae-games.txt, " +
-                         std::to_string(effective_links.size()) + " игр)…");
+    if (!amae_player.empty())
+        batch_log_append("Запуск mr-fetch (amae ID " + amae_player +
+                         ", глубина " + std::to_string(limit) + ")…");
     else
         batch_log_append("Запуск mr-fetch…");
     if (batch_label_)

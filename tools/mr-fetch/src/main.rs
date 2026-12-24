@@ -183,7 +183,11 @@ fn read_amae_token(arg: Option<&str>) -> String {
     String::new()
 }
 
-fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<String>, String> {
+fn amae_player_uuids(
+    player_id: &str,
+    token: &str,
+    limit: usize,
+) -> Result<Vec<String>, (Vec<String>, String)> {
     let mirrors = [
         "5-data.amae-koromo.com",
         "1.data.amae-koromo.com",
@@ -225,12 +229,13 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
                     }
                     if body.contains("x-cap-token-required") || status == 429 {
                         log_stage("amae", "HTTP 429: требуется CAP-токен amae-koromo");
-                        return Err(
+                        return Err((
+                            uuids,
                             "amae-koromo требует CAP-токен (HTTP 429). Откройте страницу игрока \
                              в браузере и скопируйте заголовок Authorization: Bearer … из запроса \
                              player_records в amae-token.txt, либо используйте userscript."
                                 .into(),
-                        );
+                        ));
                     }
                     last_err = format!("{host}: HTTP {status}");
                     if status >= 500 || status == 0 {
@@ -245,12 +250,14 @@ fn amae_player_uuids(player_id: &str, token: &str, limit: usize) -> Result<Vec<S
             }
         }
         let Some(body) = body_opt else {
-            return Err(format!("amae-koromo недоступен: {last_err}"));
+            return Err((uuids, format!("amae-koromo недоступен: {last_err}")));
         };
-        let arr: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| format!("amae-koromo json: {e}"))?;
+        let arr: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => return Err((uuids, format!("amae-koromo json: {e}"))),
+        };
         let Some(items) = arr.as_array() else {
-            return Err("amae-koromo: неожиданный ответ".into());
+            return Err((uuids, "amae-koromo: неожиданный ответ".into()));
         };
         if items.is_empty() {
             break;
@@ -354,6 +361,53 @@ fn append_uuids_from_file(
         }
     }
     uuids.len() - before
+}
+
+fn supplement_from_downloads(
+    uuids: &mut Vec<String>,
+    remaining: usize,
+) -> (Vec<String>, Option<String>) {
+    let downloads = home_root().join("downloads");
+    let mut parts: Vec<String> = Vec::new();
+    let mut stale_warning: Option<String> = None;
+    let before = uuids.len();
+
+    let games_path = downloads.join("amae-games.txt");
+    let from_games = append_uuids_from_file(&games_path, Some(remaining), uuids);
+    if from_games > 0 {
+        let age = file_age_minutes(&games_path).unwrap_or(0);
+        if age >= 15 {
+            parts.push(format!(
+                "{} ({} игр, обновлён {} мин назад)",
+                games_path.display(),
+                from_games,
+                age
+            ));
+            stale_warning = Some(format!(
+                "Список {} устарел (обновлён {} мин назад). Новые игры могли не попасть: откройте страницу amae-koromo с обновлённым userscript, чтобы обновить список.",
+                games_path.display(),
+                age
+            ));
+        } else {
+            parts.push(format!(
+                "{} ({} игр)",
+                games_path.display(),
+                from_games
+            ));
+        }
+    }
+
+    let left = remaining.saturating_sub(uuids.len() - before);
+    let links_path = downloads.join("links.txt");
+    let from_links = append_uuids_from_file(&links_path, Some(left), uuids);
+    if from_links > 0 {
+        parts.push(format!(
+            "{} ({} ссылок)",
+            links_path.display(),
+            from_links
+        ));
+    }
+    (parts, stale_warning)
 }
 
 fn file_age_minutes(path: &Path) -> Option<u64> {
@@ -540,7 +594,10 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut uuids = collect_inputs(&inputs)?;
     if let Some(pid) = &amae_player {
         let amae_token = read_amae_token(amae_token_arg.as_deref());
-        match amae_player_uuids(pid.trim(), &amae_token, count.max(1)) {
+        let requested = count.max(1);
+        let explicit = !uuids.is_empty();
+        let mut api_error: Option<String> = None;
+        match amae_player_uuids(pid.trim(), &amae_token, requested) {
             Ok(from_amae) => {
                 if json_mode {
                     emit_json(json!({"event":"amae","player": pid, "games": from_amae.len()}));
@@ -554,67 +611,75 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            Err(e) if e.contains("429") || e.contains("CAP-токен") => {
-                let explicit = !uuids.is_empty();
-                if explicit {
-                    emit_warning(&format!(
-                        "amae-koromo требует CAP-токен (HTTP 429); используются указанные ссылки ({})",
-                        uuids.len()
-                    ));
-                } else {
-                    let downloads = home_root().join("downloads");
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut stale_warning: Option<String> = None;
-
-                    let games_path = downloads.join("amae-games.txt");
-                    let from_games =
-                        append_uuids_from_file(&games_path, Some(count.max(1)), &mut uuids);
-                    if from_games > 0 {
-                        let age = file_age_minutes(&games_path).unwrap_or(0);
-                        if age >= 15 {
-                            parts.push(format!(
-                                "{} ({} игр, обновлён {} мин назад)",
-                                games_path.display(),
-                                from_games,
-                                age
-                            ));
-                            stale_warning = Some(format!(
-                                "Список {} устарел (обновлён {} мин назад). Новые игры могли не попасть: откройте страницу amae-koromo с обновлённым userscript, чтобы обновить список.",
-                                games_path.display(),
-                                age
-                            ));
-                        } else {
-                            parts.push(format!(
-                                "{} ({} игр)",
-                                games_path.display(),
-                                from_games
-                            ));
+            Err((partial, e)) => {
+                if !partial.is_empty() {
+                    let got = partial.len();
+                    for u in partial {
+                        let u = u.to_lowercase();
+                        if !uuids.iter().any(|x| x == &u) {
+                            uuids.push(u);
                         }
                     }
-
-                    let links_path = downloads.join("links.txt");
-                    let from_links = append_uuids_from_file(&links_path, None, &mut uuids);
-                    if from_links > 0 {
-                        parts.push(format!(
-                            "{} ({} ссылок)",
-                            links_path.display(),
-                            from_links
-                        ));
-                    }
-
-                    if parts.is_empty() {
-                        return Err(e);
-                    }
                     emit_warning(&format!(
-                        "amae-koromo требует CAP-токен (HTTP 429); использован резервный список: {}",
+                        "amae-koromo вернул только {} игр из {}: {}",
+                        got, requested, e
+                    ));
+                }
+                api_error = Some(e);
+            }
+        }
+
+        if let Some(e) = &api_error {
+            let cap_error = e.contains("429") || e.contains("CAP-токен");
+            if explicit {
+                emit_warning(&format!(
+                    "amae-koromo недоступен ({}); используются указанные ссылки ({})",
+                    e,
+                    uuids.len()
+                ));
+            } else {
+                let remaining = requested.saturating_sub(uuids.len());
+                let (parts, stale_warning) =
+                    supplement_from_downloads(&mut uuids, remaining);
+                if parts.is_empty() {
+                    if uuids.is_empty() {
+                        return Err(e.clone());
+                    }
+                } else {
+                    emit_warning(&format!(
+                        "amae-koromo {}; использован резервный список: {}",
+                        if cap_error {
+                            "требует CAP-токен (HTTP 429)"
+                        } else {
+                            "недоступен"
+                        },
                         parts.join(" + ")
                     ));
-                    if let Some(w) = stale_warning {
-                        emit_warning(&w);
-                    }
+                }
+                if let Some(w) = stale_warning {
+                    emit_warning(&w);
                 }
             }
-            Err(e) => return Err(e),
+        } else if !explicit && uuids.len() < requested {
+            let remaining = requested.saturating_sub(uuids.len());
+            let (_parts, stale_warning) =
+                supplement_from_downloads(&mut uuids, remaining);
+            if let Some(w) = stale_warning {
+                emit_warning(&w);
+            }
+        }
+
+        if uuids.len() < requested {
+            emit_warning(&format!(
+                "Найдено {} игр из {} запрошенных: {}",
+                uuids.len(),
+                requested,
+                if api_error.is_some() {
+                    "часть источников недоступна или в резервных списках меньше игр; обновите список amae-koromo через userscript и полистайте историю"
+                } else {
+                    "история amae-koromo закончилась или вернула меньше записей; обновите список через userscript, если игр должно быть больше"
+                }
+            ));
         }
     }
     if uuids.is_empty() {
