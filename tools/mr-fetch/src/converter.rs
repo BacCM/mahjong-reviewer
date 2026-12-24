@@ -610,6 +610,7 @@ pub fn convert(head_bytes: &[u8], body: &[u8]) -> Result<Value, String> {
         "sx": sx,
         "name": names,
         "sc": sc,
+        "played_ts": head.end_time,
         "title": [ruledisp, date],
         "log": log,
     }))

@@ -31,6 +31,8 @@ struct StatsChartBar {
     double match_pct = 0.0;
     double rating = 0.0;
     double ev_loss = 0.0;
+    double error_pct = 0.0;
+    double place_avg = 0.0;
     bool has = false;
 };
 
@@ -153,6 +155,7 @@ private:
     bool run_stats_json(std::string &out, std::string &err);
     void load_stats();
     void sync_stats_chart_controls();
+    void start_seats_backfill();
     void adopt_report();
     int effective_jobs() const;
     void batch_refresh_progress();
@@ -221,6 +224,10 @@ private:
     static void on_stats_metric_toggled(GtkToggleButton *, gpointer);
     static void on_stats_scope_toggled(GtkToggleButton *, gpointer);
     static void on_stats_chart_clicked(GtkWidget *, GdkEventButton *, gpointer);
+    static void on_stats_time_metric(GtkComboBox *, gpointer);
+    static void on_stats_time_mode(GtkToggleButton *, gpointer);
+    static gboolean on_stats_time_draw(GtkWidget *, cairo_t *, gpointer);
+    static void on_stats_backfill(GtkButton *, gpointer);
     static void on_stats_row_activated(GtkTreeView *, GtkTreePath *,
                                        GtkTreeViewColumn *, gpointer);
     static void on_stats_open(GtkButton *, gpointer);
@@ -298,9 +305,19 @@ private:
     GtkWidget *stats_view_ = nullptr;
     GtkListStore *stats_store_ = nullptr;
     GtkWidget *stats_chart_ = nullptr;
+    GtkWidget *stats_time_chart_ = nullptr;
+    GtkWidget *stats_time_metric_combo_ = nullptr;
+    GtkWidget *stats_time_mode4_ = nullptr;
+    GtkWidget *stats_time_mode24_ = nullptr;
+    GtkWidget *stats_backfill_button_ = nullptr;
     std::array<GtkWidget *, STATS_SCOPE_COUNT> stats_scope_toggles_{};
     std::array<GtkWidget *, STATS_METRIC_COUNT> stats_metric_toggles_{};
     std::array<std::vector<StatsChartBar>, STATS_SCOPE_COUNT> stats_chart_bars_;
+    std::array<std::vector<StatsChartBar>, 2> stats_time_bars_;
+    int stats_time_mode_ = 0;
+    int stats_time_metric_ = 0;
+    int stats_games_total_ = 0;
+    int stats_seats_covered_ = 0;
     double stats_match_avg_ = 0.0;
     double stats_rating_avg_ = 0.0;
     double stats_ev_avg_ = 0.0;
@@ -353,6 +370,7 @@ private:
     GDataInputStream *stderr_stream_ = nullptr;
     GSubprocess *batch_proc_ = nullptr;
     GDataInputStream *batch_stream_ = nullptr;
+    bool batch_seats_mode_ = false;
     GSubprocess *majsoul_proc_ = nullptr;
     GDataInputStream *majsoul_stream_ = nullptr;
     size_t majsoul_added_ = 0;
@@ -371,6 +389,7 @@ private:
     size_t batch_processed_ = 0;
     int batch_active_ = 0;
     int parallel_jobs_ = 0;
+    bool review_all_players_ = true;
 #ifdef G_OS_WIN32
     void *batch_job_ = nullptr;
 #endif

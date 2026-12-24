@@ -1,3 +1,4 @@
+use chrono::{Local, NaiveDateTime, TimeZone, Timelike};
 use convlog::tenhou::Log as TenhouLog;
 use convlog::Event as LogEvent;
 use serde_json::{json, Value};
@@ -261,6 +262,7 @@ struct Task {
     name: String,
     kyoku_count: usize,
     aliases: Vec<PathBuf>,
+    seats_only: bool,
 }
 
 #[derive(Default)]
@@ -281,6 +283,7 @@ struct Ctx {
     threads: u32,
     json_mode: bool,
     force: bool,
+    all_players: bool,
     total: usize,
     counters: Arc<Mutex<Counters>>,
 }
@@ -849,6 +852,271 @@ fn extract_metrics(report: &Value, player: u8, name: &str, source: &Source, filt
     })
 }
 
+fn seats_n_from_names(names: &[String]) -> usize {
+    if names.len() >= 2 {
+        names.len().min(4)
+    } else {
+        4
+    }
+}
+
+fn brief_from_report(report: &Value, thresholds: ErrorThresholds) -> Value {
+    let review = report.get("review").cloned().unwrap_or(Value::Null);
+    let raw_rating = review.get("rating").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let rating100 = if raw_rating <= 1.5 { raw_rating * 100.0 } else { raw_rating };
+    let mut total = 0i64;
+    let mut agree = 0i64;
+    let mut tolerable = 0i64;
+    let mut disagree = 0i64;
+    let mut ev_total = 0.0f64;
+    let mut losses: Vec<f64> = Vec::new();
+    if let Some(kyokus) = review.get("kyokus").and_then(|v| v.as_array()) {
+        for k in kyokus {
+            for e in k.get("entries").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let actual = first_move(e.get("actual"));
+                let (best_ev, actual_ev, _) = ev_stats(&e, &actual);
+                let loss = (best_ev - actual_ev).max(0.0);
+                total += 1;
+                ev_total += loss;
+                losses.push(round3(loss));
+                match e.get("acceptance").and_then(|v| v.as_str()).unwrap_or("") {
+                    "agree" => agree += 1,
+                    "tolerable" => tolerable += 1,
+                    "disagree" => disagree += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut inacc = 0i64;
+    let mut mist = 0i64;
+    let mut blunder = 0i64;
+    for loss in &losses {
+        if *loss > thresholds.blunder {
+            blunder += 1;
+        } else if *loss > thresholds.mistake {
+            mist += 1;
+        } else if *loss > thresholds.inaccuracy {
+            inacc += 1;
+        }
+    }
+    json!({
+        "rating": round3(rating100),
+        "match_pct": round3(if total > 0 { agree as f64 * 100.0 / total as f64 } else { 0.0 }),
+        "ev_loss_avg": round3(if total > 0 { ev_total / total as f64 } else { 0.0 }),
+        "decisions": total,
+        "agree": agree,
+        "tolerable": tolerable,
+        "disagree": disagree,
+        "errors": inacc + mist + blunder,
+        "inaccuracies": inacc,
+        "mistakes": mist,
+        "blunders": blunder,
+        "losses": losses,
+    })
+}
+
+fn make_seat_entry(seat: u8, name: &str, brief: Value) -> Value {
+    let mut o = serde_json::Map::new();
+    o.insert("seat".into(), json!(seat));
+    o.insert("name".into(), json!(name));
+    if let Some(m) = brief.as_object() {
+        for (k, v) in m {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(o)
+}
+
+fn ensure_primary_seat(game: &mut Value, player: u8, name: &str, seats_n: usize) {
+    let mut seats = game
+        .get("seats")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has_primary = seats.iter().any(|s| {
+        s.get("seat").and_then(|v| v.as_u64()) == Some(player as u64)
+            && s.get("rating").and_then(|v| v.as_f64()).is_some()
+    });
+    if !has_primary {
+        let summary = game.get("summary").cloned().unwrap_or(Value::Null);
+        let mut losses: Vec<f64> = Vec::new();
+        if let Some(arr) = game.get("decisions").and_then(|v| v.as_array()) {
+            for d in arr {
+                losses.push(d.get("ev_loss").and_then(|v| v.as_f64()).unwrap_or(0.0));
+            }
+        }
+        let total = summary.get("total").and_then(|v| v.as_i64()).unwrap_or(losses.len() as i64);
+        let entry = json!({
+            "seat": player,
+            "name": name,
+            "rating": summary.get("rating").cloned().unwrap_or(json!(0.0)),
+            "match_pct": summary.get("match_pct").cloned().unwrap_or(json!(0.0)),
+            "ev_loss_avg": summary.get("ev_loss_avg").cloned().unwrap_or(json!(0.0)),
+            "decisions": total,
+            "agree": summary.get("agree").cloned().unwrap_or(json!(0)),
+            "tolerable": summary.get("tolerable").cloned().unwrap_or(json!(0)),
+            "disagree": summary.get("disagree").cloned().unwrap_or(json!(0)),
+            "errors": summary.get("disagree").cloned().unwrap_or(json!(0)),
+            "losses": losses,
+        });
+        seats.push(entry);
+    }
+    seats.sort_by_key(|s| s.get("seat").and_then(|v| v.as_u64()).unwrap_or(0));
+    game["seats"] = Value::Array(seats);
+    game["seats_expected"] = json!(seats_n);
+}
+
+fn seats_complete(game: &Value, seats_n: usize) -> bool {
+    let Some(arr) = game.get("seats").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    (0..seats_n).all(|i| {
+        arr.iter().any(|s| {
+            s.get("seat").and_then(|v| v.as_u64()) == Some(i as u64)
+                && s.get("rating").and_then(|v| v.as_f64()).is_some()
+        })
+    })
+}
+
+fn save_game_json(path: &Path, game: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(game).map_err(|e| e.to_string())?;
+    write_atomic(path, text.as_bytes())
+}
+
+fn update_game_seat(
+    lib: &Path,
+    key: &str,
+    seats_n: usize,
+    entry: Value,
+) -> Result<(), String> {
+    let path = lib.join("games").join(format!("{key}.json"));
+    let mut game = read_json(&path)?;
+    let mut arr = game
+        .get("seats")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let seat_id = entry.get("seat").and_then(|v| v.as_u64()).unwrap_or(0);
+    arr.retain(|s| s.get("seat").and_then(|v| v.as_u64()) != Some(seat_id));
+    arr.push(entry);
+    arr.sort_by_key(|s| s.get("seat").and_then(|v| v.as_u64()).unwrap_or(0));
+    game["seats"] = Value::Array(arr);
+    game["seats_expected"] = json!(seats_n);
+    save_game_json(&path, &game)
+}
+
+fn seat_names(task: &Task, seats_n: usize) -> Vec<String> {
+    let mut names = task.source.names.clone();
+    if names.len() < seats_n {
+        if let Ok(log) = read_json(&task.source.log_path) {
+            if let Some(arr) = log.get("name").and_then(|v| v.as_array()) {
+                names = arr
+                    .iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect();
+            }
+        }
+    }
+    names.resize(seats_n, String::new());
+    names
+}
+
+fn review_missing_seats(task: &Task, ctx: &Ctx, seats_n: usize) -> Result<usize, String> {
+    let game_path = ctx.lib.join("games").join(format!("{}.json", task.key));
+    let mut game = read_json(&game_path)?;
+    let names = seat_names(task, seats_n);
+    let primary_name = names
+        .get(task.player as usize)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| task.name.clone());
+    ensure_primary_seat(&mut game, task.player, &primary_name, seats_n);
+    save_game_json(&game_path, &game)?;
+
+    let mut done = 0usize;
+    let mut first_err: Option<String> = None;
+    for seat in 0..seats_n {
+        let present = game
+            .get("seats")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|s| {
+                    s.get("seat").and_then(|v| v.as_u64()) == Some(seat as u64)
+                        && s.get("rating").and_then(|v| v.as_f64()).is_some()
+                })
+            })
+            .unwrap_or(false);
+        if present {
+            continue;
+        }
+        let report_dir = ctx.lib.join("reports");
+        let tmp_report = tmp_path(&report_dir.join(format!("{}-seat{}.json", task.key, seat)));
+        let log_str = task.source.log_path.to_string_lossy().to_string();
+        let seat_s = seat.to_string();
+        let mut cmd = Command::new(&ctx.reviewer);
+        cmd.args([
+            "-e",
+            "akochan",
+            "-i",
+            &log_str,
+            "-a",
+            &seat_s,
+            "--akochan-dir",
+            &ctx.akochan.to_string_lossy(),
+            "--json",
+            "-o",
+            &tmp_report.to_string_lossy(),
+            "--no-open",
+        ]);
+        cmd.args(["--akochan-tactics", &ctx.tactics.to_string_lossy()]);
+        if !ctx.filter.is_empty() {
+            cmd.args(["-k", &ctx.filter]);
+        }
+        cmd.env("OMP_NUM_THREADS", ctx.threads.to_string());
+        let res = run_reviewer(
+            &mut cmd,
+            &task.path,
+            task.kyoku_count,
+            ctx,
+            Some((seat, seats_n)),
+        );
+        match res {
+            Ok(_) => match read_json(&tmp_report) {
+                Ok(report) => {
+                    let brief = brief_from_report(&report, ErrorThresholds::default());
+                    let name = names.get(seat).cloned().unwrap_or_default();
+                    let entry = make_seat_entry(seat as u8, &name, brief);
+                    if let Err(e) = update_game_seat(&ctx.lib, &task.key, seats_n, entry) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    } else {
+                        done += 1;
+                        game = read_json(&game_path).unwrap_or(game);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("место {}: {e}", seat + 1));
+                    }
+                }
+            },
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("место {}: {e}", seat + 1));
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_report);
+    }
+    if done > 0 || first_err.is_none() {
+        Ok(done)
+    } else {
+        Err(first_err.unwrap_or_else(|| "не удалось оценить места".into()))
+    }
+}
+
 fn first_move(v: Option<&Value>) -> (String, String) {
     let m = v
         .and_then(|a| a.as_array())
@@ -1274,6 +1542,7 @@ fn run_reviewer(
     file: &Path,
     kyoku_count: usize,
     ctx: &Ctx,
+    seat_progress: Option<(usize, usize)>,
 ) -> Result<Vec<String>, String> {
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("reviewer: {e}"))?;
@@ -1310,6 +1579,11 @@ fn run_reviewer(
                     pct = floor.min(95.0);
                 }
             }
+            if let Some((seat, seats)) = seat_progress {
+                if seats > 0 {
+                    pct = ((seat as f64) + pct / 100.0) / seats as f64 * 100.0;
+                }
+            }
             let stage_changed = stage != last_stage;
             let kyoku_changed = (kyoku, honba) != last_kyoku;
             let junme_changed = junme != last_junme;
@@ -1328,15 +1602,17 @@ fn run_reviewer(
             last_emit = Instant::now();
             let active = current_active(&ctx.counters);
             if ctx.json_mode {
-                emit(
-                    true,
-                    json!({
-                        "event":"progress","file":file.to_string_lossy(),
-                        "percent":round1(pct),"stage":stage,
-                        "kyoku":kyoku,"honba":honba,"junme":junme,
-                        "active":active
-                    }),
-                );
+                let mut ev = json!({
+                    "event":"progress","file":file.to_string_lossy(),
+                    "percent":round1(pct),"stage":stage,
+                    "kyoku":kyoku,"honba":honba,"junme":junme,
+                    "active":active
+                });
+                if let Some((seat, seats)) = seat_progress {
+                    ev["seat"] = json!(seat + 1);
+                    ev["seats"] = json!(seats);
+                }
+                emit(true, ev);
             } else {
                 println!(
                     "[{}/{}] {} {:.0}% {}",
@@ -1444,6 +1720,42 @@ fn process_task(task: &Task, ctx: &Ctx) {
 
     let report_path = ctx.lib.join("reports").join(format!("{}.json", task.key));
     let report_str = report_path.to_string_lossy().to_string();
+    let seats_n = seats_n_from_names(&task.source.names);
+    if task.seats_only {
+        let game = read_json(&ctx.lib.join("games").join(format!("{}.json", task.key)))
+            .unwrap_or(Value::Null);
+        emit(
+            ctx.json_mode,
+            json!({
+                "event":"file","file":file,"status":"reviewing",
+                "player":task.player,"key":task.key,"seats_only":true
+            }),
+        );
+        if let Err(e) = review_missing_seats(task, ctx, seats_n) {
+            emit_error(ctx, task, &e, &ctx.counters);
+            return;
+        }
+        emit(
+            ctx.json_mode,
+            json!({
+                "event":"file","file":file,"status":"reviewed","key":task.key,
+                "report":report_str,"summary":game.get("summary"),"seats_only":true
+            }),
+        );
+        bump(&ctx.counters, true, false, false);
+        for alias in &task.aliases {
+            emit(
+                ctx.json_mode,
+                json!({
+                    "event":"file","file":alias.to_string_lossy(),"status":"cached",
+                    "key":task.key,"report":report_str,"summary":game.get("summary")
+                }),
+            );
+            bump(&ctx.counters, true, true, false);
+        }
+        return;
+    }
+
     let tmp_report = tmp_path(&report_path);
     let log_str = task.source.log_path.to_string_lossy().to_string();
     let mut cmd = Command::new(&ctx.reviewer);
@@ -1473,7 +1785,12 @@ fn process_task(task: &Task, ctx: &Ctx) {
             "player":task.player,"key":task.key
         }),
     );
-    if let Err(e) = run_reviewer(&mut cmd, &task.path, task.kyoku_count, ctx) {
+    let seat_progress = if ctx.all_players {
+        Some((0usize, seats_n))
+    } else {
+        None
+    };
+    if let Err(e) = run_reviewer(&mut cmd, &task.path, task.kyoku_count, ctx, seat_progress) {
         let _ = fs::remove_file(&tmp_report);
         emit_error(ctx, task, &e, &ctx.counters);
         return;
@@ -1496,9 +1813,27 @@ fn process_task(task: &Task, ctx: &Ctx) {
         return;
     }
     let mut game = extract_metrics(&report, task.player, &task.name, &task.source, &ctx.filter);
+    let names = seat_names(task, seats_n);
+    let primary_name = names
+        .get(task.player as usize)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| task.name.clone());
+    let brief = brief_from_report(&report, ErrorThresholds::default());
+    let entry = make_seat_entry(task.player, &primary_name, brief);
+    game["seats"] = json!([entry]);
+    game["seats_expected"] = json!(seats_n);
     if let Err(e) = save_game(&ctx.lib, &task.key, &mut game, &report_path) {
         emit_error(ctx, task, &e, &ctx.counters);
         return;
+    }
+    if ctx.all_players {
+        if let Err(e) = review_missing_seats(task, ctx, seats_n) {
+            emit(
+                ctx.json_mode,
+                json!({"event":"log","stage":"seats","message":format!("Оценка остальных игроков: {e}")}),
+            );
+        }
     }
     emit(
         ctx.json_mode,
@@ -1526,6 +1861,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     let mut player: Option<u8> = None;
     let mut filter = String::new();
     let mut force = false;
+    let mut all_players = false;
     let mut json_mode = false;
     let mut lib_arg: Option<String> = None;
     let mut reviewer_arg: Option<String> = None;
@@ -1581,6 +1917,10 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 force = true;
                 i += 1;
             }
+            "--all-players" => {
+                all_players = true;
+                i += 1;
+            }
             "--json" | "--json-progress" => {
                 json_mode = true;
                 i += 1;
@@ -1620,6 +1960,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
         threads,
         json_mode,
         force,
+        all_players,
         total: inputs.len(),
         counters: counters.clone(),
     });
@@ -1663,16 +2004,22 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             continue;
         };
         let key = cache_key(&log, player, &filter, Some(tactics.as_path()));
+        let mut seats_only = false;
         if !force {
             if let Some(report_path) = report_of_game(&lib, &key) {
                 let game = read_json(&lib.join("games").join(format!("{key}.json"))).unwrap_or(Value::Null);
-                bump(&counters, true, true, false);
-                emit(json_mode, json!({
-                    "event":"file","file":path.to_string_lossy(),"status":"cached",
-                    "key":key,"report":report_path.to_string_lossy(),
-                    "summary":game.get("summary")
-                }));
-                continue;
+                let seats_n = seats_n_from_names(&source.names);
+                let need_seats = all_players && !seats_complete(&game, seats_n);
+                if !need_seats {
+                    bump(&counters, true, true, false);
+                    emit(json_mode, json!({
+                        "event":"file","file":path.to_string_lossy(),"status":"cached",
+                        "key":key,"report":report_path.to_string_lossy(),
+                        "summary":game.get("summary")
+                    }));
+                    continue;
+                }
+                seats_only = true;
             }
         }
         if let Some(&idx) = seen.get(&key) {
@@ -1693,6 +2040,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
             name,
             kyoku_count: kyoku_count(&log),
             aliases: Vec::new(),
+            seats_only,
         });
     }
 
@@ -1720,6 +2068,174 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     emit(json_mode, json!({
         "event":"summary","done":c.done,"cached":c.cached,
         "errors":c.errors,"needs_player":c.needs
+    }));
+    Ok(())
+}
+
+fn cmd_seats(args: &[String]) -> Result<(), String> {
+    let mut json_mode = false;
+    let mut lib_arg: Option<String> = None;
+    let mut reviewer_arg: Option<String> = None;
+    let mut akochan_arg: Option<String> = None;
+    let mut tactics_arg: Option<String> = None;
+    let mut threads = 1u32;
+    let mut jobs = 1usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threads" if i + 1 < args.len() => {
+                threads = args[i + 1].parse().unwrap_or(1);
+                i += 2;
+            }
+            "--jobs" | "-j" if i + 1 < args.len() => {
+                jobs = args[i + 1].parse().unwrap_or(1).max(1);
+                i += 2;
+            }
+            "--library" if i + 1 < args.len() => {
+                lib_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--reviewer" if i + 1 < args.len() => {
+                reviewer_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--akochan" if i + 1 < args.len() => {
+                akochan_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--tactics" if i + 1 < args.len() => {
+                tactics_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" | "--json-progress" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--missing" => {
+                i += 1;
+            }
+            a if a.starts_with('-') => return Err(format!("unknown option {a}")),
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let lib = library_dir(lib_arg.as_deref());
+    let games_dir = lib.join("games");
+    let logs_dir = lib.join("logs");
+    let reviewer = find_reviewer(reviewer_arg.as_deref()).ok_or("mjai-reviewer not found")?;
+    let akochan = find_akochan(akochan_arg.as_deref()).ok_or("akochan not found")?;
+    let tactics = find_tactics(tactics_arg.as_deref()).ok_or("tactics.json not found")?;
+    cleanup_stale_locks(&lib);
+    cleanup_orphan_tmp(&lib.join("reports"));
+
+    let counters = Arc::new(Mutex::new(Counters::default()));
+    let mut tasks: Vec<Task> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&games_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(game) = read_json(&path) else { continue };
+            if game["partial"]["is_partial"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(key) = game
+                .get("cache_key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()))
+            else {
+                continue;
+            };
+            let mut log_path = PathBuf::from(
+                game["source"]["log"].as_str().unwrap_or(""),
+            );
+            if !log_path.is_file() {
+                if let Some(fname) = log_path.file_name() {
+                    let cand = logs_dir.join(fname);
+                    if cand.is_file() {
+                        log_path = cand;
+                    }
+                }
+            }
+            if !log_path.is_file() {
+                continue;
+            }
+            let Ok(log) = log_value(&log_path) else { continue };
+            let names: Vec<String> = log
+                .get("name")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
+                .unwrap_or_default();
+            let seats_n = seats_n_from_names(&names);
+            if seats_complete(&game, seats_n) {
+                if let Ok(mut c) = counters.lock() {
+                    c.cached += 1;
+                }
+                continue;
+            }
+            let player = game["player"]["id"].as_u64().unwrap_or(0) as u8;
+            let name = game["player"]["name"].as_str().unwrap_or("").to_string();
+            let kind = game["source"]["kind"].as_str().unwrap_or("log").to_string();
+            let display = log_path.clone();
+            tasks.push(Task {
+                path: log_path.clone(),
+                source: Source {
+                    log_path,
+                    names,
+                    player_hint: Some(player),
+                    source_kind: kind,
+                    display_path: display,
+                },
+                player,
+                key,
+                name,
+                kyoku_count: kyoku_count(&log),
+                aliases: Vec::new(),
+                seats_only: true,
+            });
+        }
+    }
+    tasks.sort_by(|a, b| a.key.cmp(&b.key));
+    let total_tasks = tasks.len();
+    let ctx = Arc::new(Ctx {
+        lib: lib.clone(),
+        reviewer,
+        akochan,
+        tactics,
+        filter: String::new(),
+        threads,
+        json_mode,
+        force: false,
+        all_players: true,
+        total: total_tasks,
+        counters: counters.clone(),
+    });
+    emit(json_mode, json!({"event":"start","total":total_tasks,"seats_only":true}));
+    let workers = jobs.min(tasks.len()).max(1);
+    let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let q = queue.clone();
+        let c = ctx.clone();
+        handles.push(thread::spawn(move || loop {
+            let task = {
+                let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
+                q.pop_front()
+            };
+            let Some(task) = task else { break };
+            process_task(&task, &c);
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let c = counters.lock().unwrap_or_else(|e| e.into_inner());
+    emit(json_mode, json!({
+        "event":"summary","done":c.done,"cached":c.cached,
+        "errors":c.errors,"needs_player":0,"seats_only":true
     }));
     Ok(())
 }
@@ -1832,6 +2348,208 @@ fn game_kyoku_errors(v: &Value, t: ErrorThresholds) -> Option<std::collections::
     Some(map)
 }
 
+fn final_places(log: &Value) -> Option<Vec<usize>> {
+    let scores = final_scores(log)?;
+    let n = scores.len();
+    let mut out = vec![0usize; n];
+    for i in 0..n {
+        let mine = scores[i];
+        let mut place = 1usize;
+        for j in 0..n {
+            if j == i {
+                continue;
+            }
+            if scores[j] > mine || (scores[j] == mine && j < i) {
+                place += 1;
+            }
+        }
+        out[i] = place;
+    }
+    Some(out)
+}
+
+fn daypart_index(hour: u32) -> usize {
+    match hour {
+        6..=11 => 0,
+        12..=17 => 1,
+        18..=23 => 2,
+        _ => 3,
+    }
+}
+
+fn daypart_id(hour: u32) -> &'static str {
+    match daypart_index(hour) {
+        0 => "morning",
+        1 => "day",
+        2 => "evening",
+        _ => "night",
+    }
+}
+
+fn local_hour_and_daypart(
+    log: &Value,
+    played_at: &str,
+) -> (Option<u32>, Option<&'static str>, Option<String>) {
+    let dt = if let Some(ts) = log.get("played_ts").and_then(|v| v.as_i64()) {
+        Local.timestamp_opt(ts, 0).single()
+    } else if !played_at.is_empty() {
+        NaiveDateTime::parse_from_str(played_at, "%Y-%m-%d %H:%M")
+            .ok()
+            .and_then(|naive| {
+                let is_majsoul = log
+                    .get("ref")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.contains('-'))
+                    .unwrap_or(false);
+                if is_majsoul {
+                    Some(chrono::Utc.from_utc_datetime(&naive).with_timezone(&Local))
+                } else {
+                    Local.from_local_datetime(&naive).single()
+                }
+            })
+    } else {
+        None
+    };
+    match dt {
+        Some(dt) => {
+            let h = dt.hour();
+            (
+                Some(h),
+                Some(daypart_id(h)),
+                Some(dt.format("%Y-%m-%d %H:%M").to_string()),
+            )
+        }
+        None => (None, None, None),
+    }
+}
+
+fn predicted_place(ratings: &[f64], idx: usize) -> f64 {
+    let r = ratings[idx];
+    let mut better = 0usize;
+    let mut equal = 0usize;
+    for (j, &x) in ratings.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        if x > r {
+            better += 1;
+        } else if x == r {
+            equal += 1;
+        }
+    }
+    better as f64 + 1.0 + equal as f64 * 0.5
+}
+
+fn seat_error_count(seat: &Value, t: ErrorThresholds) -> i64 {
+    if let Some(arr) = seat.get("losses").and_then(|v| v.as_array()) {
+        let mut n = 0i64;
+        for l in arr {
+            let loss = l.as_f64().unwrap_or(0.0);
+            if loss > t.inaccuracy {
+                n += 1;
+            }
+        }
+        n
+    } else {
+        seat.get("errors").and_then(|v| v.as_i64()).unwrap_or(0)
+    }
+}
+
+fn mean_f64(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        0.0
+    } else {
+        v.iter().sum::<f64>() / v.len() as f64
+    }
+}
+
+#[derive(Default, Clone)]
+struct TimeAgg {
+    games: i64,
+    rating_sum: f64,
+    agree_sum: f64,
+    decisions_sum: f64,
+    ev_loss_sum: f64,
+    errors_sum: i64,
+    place_sum: i64,
+    placed: i64,
+    place_counts: [i64; 4],
+    opp_sum: f64,
+    opp_n: i64,
+    luck_sum: f64,
+    luck_n: i64,
+    expected_sum: f64,
+    expected_n: i64,
+    vs_field_sum: f64,
+    vs_field_n: i64,
+}
+
+impl TimeAgg {
+    fn add(
+        &mut self,
+        g: &Value,
+        errors: i64,
+        place: Option<usize>,
+        luck: Option<f64>,
+        expected: Option<f64>,
+        opp: Option<f64>,
+        vs_field: Option<f64>,
+    ) {
+        let s = &g["summary"];
+        self.games += 1;
+        self.rating_sum += s["rating"].as_f64().unwrap_or(0.0);
+        self.agree_sum += s["agree"].as_f64().unwrap_or(0.0);
+        self.decisions_sum += s["total"].as_f64().unwrap_or(0.0);
+        self.ev_loss_sum += s["ev_loss_total"].as_f64().unwrap_or(0.0);
+        self.errors_sum += errors;
+        if let Some(p) = place {
+            if (1..=4).contains(&p) {
+                self.placed += 1;
+                self.place_sum += p as i64;
+                self.place_counts[p - 1] += 1;
+            }
+        }
+        if let Some(v) = opp {
+            self.opp_sum += v;
+            self.opp_n += 1;
+        }
+        if let Some(v) = luck {
+            self.luck_sum += v;
+            self.luck_n += 1;
+        }
+        if let Some(v) = expected {
+            self.expected_sum += v;
+            self.expected_n += 1;
+        }
+        if let Some(v) = vs_field {
+            self.vs_field_sum += v;
+            self.vs_field_n += 1;
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let decisions = self.decisions_sum.max(1.0);
+        json!({
+            "games": self.games,
+            "rating_avg": round3(if self.games > 0 { self.rating_sum / self.games as f64 } else { 0.0 }),
+            "match_pct": round3(if self.decisions_sum > 0.0 { self.agree_sum * 100.0 / decisions } else { 0.0 }),
+            "error_pct": round3(if self.decisions_sum > 0.0 { self.errors_sum as f64 * 100.0 / decisions } else { 0.0 }),
+            "errors": self.errors_sum,
+            "errors_per_game": round2(if self.games > 0 { self.errors_sum as f64 / self.games as f64 } else { 0.0 }),
+            "decisions": self.decisions_sum as i64,
+            "ev_loss_avg": round3(if self.decisions_sum > 0.0 { self.ev_loss_sum / decisions } else { 0.0 }),
+            "place_avg": round3(if self.placed > 0 { self.place_sum as f64 / self.placed as f64 } else { 0.0 }),
+            "place_counts": self.place_counts,
+            "opp_rating_avg": round3(if self.opp_n > 0 { self.opp_sum / self.opp_n as f64 } else { 0.0 }),
+            "games_with_field": self.opp_n,
+            "luck_avg": round3(if self.luck_n > 0 { self.luck_sum / self.luck_n as f64 } else { 0.0 }),
+            "games_with_luck": self.luck_n,
+            "expected_place_avg": round3(if self.expected_n > 0 { self.expected_sum / self.expected_n as f64 } else { 0.0 }),
+            "vs_field_avg": round3(if self.vs_field_n > 0 { self.vs_field_sum / self.vs_field_n as f64 } else { 0.0 }),
+        })
+    }
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut lib_arg = None;
     let mut json_mode = false;
@@ -1907,9 +2625,19 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut place_games = 0i64;
     let mut overview = OverviewStats::default();
     let mut game_errors: Vec<i64> = Vec::with_capacity(games.len());
-    for g in &games {
+    let mut dayparts: Vec<TimeAgg> = vec![TimeAgg::default(); 4];
+    let mut hours: Vec<TimeAgg> = vec![TimeAgg::default(); 24];
+    let mut game_infos: Vec<Value> = vec![Value::Null; games.len()];
+    let mut time_known_games = 0i64;
+    let mut seats_covered_games = 0i64;
+    for (gidx, g) in games.iter().enumerate() {
         total_games += 1;
         let player_id = g["player"]["id"].as_u64();
+        let mut own_place: Option<usize> = None;
+        let mut log_parsed: Option<Value> = None;
+        let mut hour_local: Option<u32> = None;
+        let mut daypart: Option<&'static str> = None;
+        let mut played_local: Option<String> = None;
         if let Some(pid) = player_id {
             let log_path = resolve_game_log_path(g, &logs_dir);
             if let Ok(log_text) = fs::read_to_string(&log_path) {
@@ -1920,7 +2648,16 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                             place_sum += p as i64;
                             place_games += 1;
                         }
+                        own_place = Some(p);
                     }
+                    let (h, dp, local_str) = local_hour_and_daypart(
+                        &log,
+                        g["played_at"].as_str().unwrap_or(""),
+                    );
+                    hour_local = h;
+                    daypart = dp;
+                    played_local = local_str;
+                    log_parsed = Some(log);
                 }
                 overview_for_log(&log_text, pid as u8, &mut overview);
             }
@@ -1928,6 +2665,107 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         let s = &g["summary"];
         let (errs, _, _, _) = game_error_counts(g, thresholds);
         game_errors.push(errs);
+        let own_rating = s["rating"].as_f64().unwrap_or(0.0);
+        let own_pid = player_id.unwrap_or(0) as usize;
+        let all_places = log_parsed.as_ref().and_then(final_places);
+        let seats_arr = g.get("seats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let seats_n = g
+            .get("seats_expected")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .filter(|v| (2..=4).contains(v))
+            .or_else(|| {
+                log_parsed.as_ref().and_then(|log| {
+                    log.get("name")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len().clamp(2, 4))
+                })
+            })
+            .unwrap_or(4);
+        let seats_complete = (0..seats_n).all(|i| {
+            seats_arr.iter().any(|seat| {
+                seat.get("seat").and_then(|v| v.as_u64()) == Some(i as u64)
+                    && seat.get("rating").and_then(|v| v.as_f64()).is_some()
+            })
+        });
+        if seats_complete {
+            seats_covered_games += 1;
+        }
+        let mut expected_place: Option<f64> = None;
+        let mut luck: Option<f64> = None;
+        let mut table_avg: Option<f64> = None;
+        let mut opp_avg: Option<f64> = None;
+        let mut vs_field: Option<f64> = None;
+        let mut seats_out: Vec<Value> = Vec::new();
+        if seats_complete && own_pid < seats_n {
+            let ratings: Vec<f64> = (0..seats_n)
+                .map(|i| {
+                    seats_arr
+                        .iter()
+                        .find(|x| x.get("seat").and_then(|v| v.as_u64()) == Some(i as u64))
+                        .and_then(|x| x.get("rating").and_then(|v| v.as_f64()))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let exp = predicted_place(&ratings, own_pid);
+            expected_place = Some(exp);
+            luck = own_place.map(|p| exp - p as f64);
+            table_avg = Some(mean_f64(&ratings));
+            let opp_sum: f64 = ratings.iter().sum::<f64>() - ratings[own_pid];
+            if seats_n > 1 {
+                opp_avg = Some(opp_sum / (seats_n - 1) as f64);
+                vs_field = opp_avg.map(|o| own_rating - o);
+            }
+            for seat in 0..seats_n {
+                if let Some(so) = seats_arr
+                    .iter()
+                    .find(|x| x.get("seat").and_then(|v| v.as_u64()) == Some(seat as u64))
+                {
+                    let mut pr = serde_json::Map::new();
+                    pr.insert("seat".into(), json!(seat));
+                    pr.insert("name".into(), so.get("name").cloned().unwrap_or(json!("")));
+                    pr.insert("rating".into(), so.get("rating").cloned().unwrap_or(json!(0.0)));
+                    pr.insert("match_pct".into(), so.get("match_pct").cloned().unwrap_or(json!(0.0)));
+                    pr.insert("ev_loss_avg".into(), so.get("ev_loss_avg").cloned().unwrap_or(json!(0.0)));
+                    pr.insert("decisions".into(), so.get("decisions").cloned().unwrap_or(json!(0)));
+                    pr.insert("errors".into(), json!(seat_error_count(so, thresholds)));
+                    pr.insert(
+                        "place".into(),
+                        all_places
+                            .as_ref()
+                            .and_then(|p| p.get(seat))
+                            .map(|p| json!(p))
+                            .unwrap_or(Value::Null),
+                    );
+                    seats_out.push(Value::Object(pr));
+                }
+            }
+        }
+        if let (Some(h), Some(_)) = (hour_local, daypart) {
+            time_known_games += 1;
+            let di = daypart_index(h);
+            dayparts[di].add(g, errs, own_place, luck, expected_place, opp_avg, vs_field);
+            hours[h as usize].add(g, errs, own_place, luck, expected_place, opp_avg, vs_field);
+        }
+        let decisions = s["total"].as_f64().unwrap_or(0.0);
+        game_infos[gidx] = json!({
+            "place": own_place,
+            "rating": own_rating,
+            "match_pct": s["match_pct"].as_f64().unwrap_or(0.0),
+            "error_pct": if decisions > 0.0 { round3(errs as f64 * 100.0 / decisions) } else { 0.0 },
+            "errors": errs,
+            "ev_loss_avg": s["ev_loss_avg"].as_f64().unwrap_or(0.0),
+            "expected_place": expected_place.map(round3),
+            "luck": luck.map(round3),
+            "table_rating_avg": table_avg.map(round3),
+            "opp_rating_avg": opp_avg.map(round3),
+            "vs_field": vs_field.map(round3),
+            "hour_local": hour_local,
+            "daypart": daypart,
+            "played_local": played_local,
+            "seats_complete": seats_complete,
+            "seats": seats_out,
+        });
         total_decisions += s["total"].as_i64().unwrap_or(0);
         agree += s["agree"].as_i64().unwrap_or(0);
         disagree += errs;
@@ -1983,6 +2821,160 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    let mut chrono_idx: Vec<usize> = (0..games.len()).collect();
+    chrono_idx.sort_by(|&a, &b| {
+        let da = games[a]["played_at"].as_str().unwrap_or("");
+        let db = games[b]["played_at"].as_str().unwrap_or("");
+        da.cmp(db).then_with(|| {
+            let ka = games[a]["cache_key"].as_str().unwrap_or("");
+            let kb = games[b]["cache_key"].as_str().unwrap_or("");
+            ka.cmp(kb)
+        })
+    });
+    let mut own_hist: Vec<f64> = Vec::new();
+    let mut all_rating_sum = 0.0f64;
+    let mut all_rating_n = 0usize;
+    for &idx in &chrono_idx {
+        let g = &games[idx];
+        let rating = g["summary"]["rating"].as_f64().unwrap_or(0.0);
+        let before_avg = if own_hist.is_empty() {
+            Value::Null
+        } else {
+            json!(round3(mean_f64(&own_hist)))
+        };
+        let before10 = if own_hist.is_empty() {
+            Value::Null
+        } else {
+            let start = own_hist.len().saturating_sub(10);
+            json!(round3(mean_f64(&own_hist[start..])))
+        };
+        let delta = if own_hist.is_empty() {
+            Value::Null
+        } else {
+            json!(round3(rating - mean_f64(&own_hist)))
+        };
+        let delta10 = if own_hist.is_empty() {
+            Value::Null
+        } else {
+            let start = own_hist.len().saturating_sub(10);
+            json!(round3(rating - mean_f64(&own_hist[start..])))
+        };
+        let all_before = if all_rating_n > 0 {
+            json!(round3(all_rating_sum / all_rating_n as f64))
+        } else {
+            Value::Null
+        };
+        own_hist.push(rating);
+        let start = own_hist.len().saturating_sub(10);
+        let rolling10 = round3(mean_f64(&own_hist[start..]));
+        if let Some(obj) = game_infos[idx].as_object_mut() {
+            obj.insert("rating_before_avg".into(), before_avg);
+            obj.insert("rating_delta".into(), delta);
+            obj.insert("rating_avg10_before".into(), before10);
+            obj.insert("rating_delta10".into(), delta10);
+            obj.insert("rolling_avg10".into(), json!(rolling10));
+            obj.insert("all_rating_avg_before".into(), all_before);
+        }
+        if game_infos[idx]["seats_complete"].as_bool().unwrap_or(false) {
+            if let Some(arr) = game_infos[idx]["seats"].as_array() {
+                for seat in arr {
+                    if let Some(r) = seat["rating"].as_f64() {
+                        all_rating_sum += r;
+                        all_rating_n += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut luck_sum = 0.0f64;
+    let mut luck_n = 0i64;
+    let mut expected_sum = 0.0f64;
+    let mut actual_sum = 0.0f64;
+    let mut opp_sum = 0.0f64;
+    let mut opp_n = 0i64;
+    let mut vs_sum = 0.0f64;
+    let mut vs_n = 0i64;
+    for info in &game_infos {
+        if let Some(v) = info["luck"].as_f64() {
+            luck_sum += v;
+            luck_n += 1;
+        }
+        if let Some(v) = info["expected_place"].as_f64() {
+            expected_sum += v;
+            if let Some(p) = info["place"].as_f64() {
+                actual_sum += p;
+            }
+        }
+        if let Some(v) = info["opp_rating_avg"].as_f64() {
+            opp_sum += v;
+            opp_n += 1;
+        }
+        if let Some(v) = info["vs_field"].as_f64() {
+            vs_sum += v;
+            vs_n += 1;
+        }
+    }
+    let recent10_rating = if own_hist.is_empty() {
+        0.0
+    } else {
+        let start = own_hist.len().saturating_sub(10);
+        mean_f64(&own_hist[start..])
+    };
+    let rating_series: Vec<Value> = chrono_idx
+        .iter()
+        .map(|&idx| {
+            let g = &games[idx];
+            let info = &game_infos[idx];
+            json!({
+                "cache_key": g.get("cache_key"),
+                "played_at": g.get("played_at"),
+                "rating": info["rating"],
+                "rolling_avg10": info["rolling_avg10"],
+                "before_avg": info["rating_before_avg"],
+                "delta": info["rating_delta"],
+                "place": info["place"],
+                "expected_place": info["expected_place"],
+                "luck": info["luck"],
+                "hour_local": info["hour_local"],
+                "daypart": info["daypart"],
+            })
+        })
+        .collect();
+    let insights = json!({
+        "games": total_games,
+        "seats_covered_games": seats_covered_games,
+        "time_known_games": time_known_games,
+        "rating_recent10": round3(recent10_rating),
+        "rating_avg": round3(if total_games > 0 { rating_sum / total_games as f64 } else { 0.0 }),
+        "luck_avg": round3(if luck_n > 0 { luck_sum / luck_n as f64 } else { 0.0 }),
+        "luck_total": round3(luck_sum),
+        "luck_games": luck_n,
+        "expected_place_avg": round3(if luck_n > 0 { expected_sum / luck_n as f64 } else { 0.0 }),
+        "actual_place_avg": round3(if luck_n > 0 { actual_sum / luck_n as f64 } else { 0.0 }),
+        "opp_rating_avg": round3(if opp_n > 0 { opp_sum / opp_n as f64 } else { 0.0 }),
+        "vs_field_avg": round3(if vs_n > 0 { vs_sum / vs_n as f64 } else { 0.0 }),
+        "rating_series": rating_series,
+    });
+    let by_daypart_json: Vec<Value> = ["morning", "day", "evening", "night"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut v = dayparts[i].to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("daypart".into(), json!(name));
+            }
+            v
+        })
+        .collect();
+    let by_hour_json: Vec<Value> = (0..24usize)
+        .map(|h| {
+            let mut v = hours[h].to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("hour".into(), json!(h));
+            }
+            v
+        })
+        .collect();
     let by_kyoku_json: Vec<Value> = by_kyoku
         .into_iter()
         .map(|(k, (t, a, d, l))| json!({"kyoku": k, "entries": t, "agree": a, "disagree": d, "ev_loss": round3(l)}))
@@ -2048,7 +3040,7 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                 if sm.is_object() {
                     sm["disagree"] = json!(game_errors[idx]);
                 }
-                json!({
+                let mut obj = json!({
                     "cache_key": g.get("cache_key"),
                     "played_at": g.get("played_at"),
                     "rule": g.get("rule"),
@@ -2058,14 +3050,23 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                     "summary": sm,
                     "source": g.get("source"),
                     "by_kyoku": g.get("by_kyoku"),
-                })
+                });
+                if let Some(io) = game_infos[idx].as_object() {
+                    if let Some(o) = obj.as_object_mut() {
+                        for (k, v) in io {
+                            o.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                obj
             })
             .collect();
         println!("{}", serde_json::to_string(&json!({
             "summary": summary, "overview": overview_json, "games": light,
             "by_kyoku": by_kyoku_json, "by_junme": by_junme_json,
             "by_moves": by_moves_json, "by_seat": by_seats_json,
-            "by_rule": by_rules_json
+            "by_rule": by_rules_json, "by_daypart": by_daypart_json,
+            "by_hour": by_hour_json, "insights": insights
         })).unwrap_or_default());
     } else {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
@@ -2430,9 +3431,10 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     eprintln!("usage:");
-    eprintln!("  mr-batch add [--name NICK] [--player N] [--kyoku LIST] [--jobs N] [--force] [--json] FILES/DIRS...");
+    eprintln!("  mr-batch add [--name NICK] [--player N] [--kyoku LIST] [--jobs N] [--all-players] [--force] [--json] FILES/DIRS...");
     eprintln!("  mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]");
     eprintln!("  mr-batch check --log LOG --player N [--kyoku LIST]");
+    eprintln!("  mr-batch seats [--missing] [--jobs N] [--json]");
     eprintln!("  mr-batch list [--json]");
     eprintln!("  mr-batch library [--json]");
     eprintln!("  mr-batch stats [--name NICK] [--json]");
@@ -2449,6 +3451,7 @@ fn main() {
         "add" => cmd_add(&args[1..]),
         "adopt" => cmd_adopt(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "seats" => cmd_seats(&args[1..]),
         "library" => cmd_library(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "stats" => cmd_stats(&args[1..]),

@@ -698,13 +698,14 @@ void App::build_overview_page() {
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(kpi_flow),
                                     GTK_SELECTION_NONE);
     gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(kpi_flow), TRUE);
-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(kpi_flow), 7);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(kpi_flow), 5);
     gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(kpi_flow), 2);
     gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(kpi_flow), 8);
     gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(kpi_flow), 8);
     static const char *kpi_titles[] = {
         "Игр всего", "Среднее место", "Победы", "Набросы",
-        "Риичи",     "Взятия",       "Match%"};
+        "Риичи",     "Взятия",       "Match%", "Рейтинг 10",
+        "Удача",     "Стол"};
     for (const char *kt : kpi_titles) {
         GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
         gtk_style_context_add_class(gtk_widget_get_style_context(card),
@@ -1013,6 +1014,14 @@ void App::build_stats_page() {
     g_signal_connect(open_btn, "clicked", G_CALLBACK(on_stats_open), this);
     gtk_box_pack_start(GTK_BOX(toolbar), refresh, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(toolbar), open_btn, FALSE, FALSE, 0);
+    stats_backfill_button_ = gtk_button_new_with_label("Дооценить игроков");
+    gtk_widget_set_tooltip_text(
+        stats_backfill_button_,
+        "Запустить akochan для остальных мест в играх без полной оценки "
+        "(в 4 раза дольше обычного разбора)");
+    g_signal_connect(stats_backfill_button_, "clicked",
+                     G_CALLBACK(on_stats_backfill), this);
+    gtk_box_pack_start(GTK_BOX(toolbar), stats_backfill_button_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(stats_page_), toolbar, FALSE, FALSE, 0);
 
     stats_summary_ = gtk_label_new("Нет данных.");
@@ -1062,11 +1071,52 @@ void App::build_stats_page() {
     gtk_box_pack_start(GTK_BOX(stats_page_), chart_controls, FALSE, FALSE, 0);
 
     stats_chart_ = gtk_drawing_area_new();
-    gtk_widget_set_size_request(stats_chart_, -1, 220);
+    gtk_widget_set_size_request(stats_chart_, -1, 190);
     g_signal_connect(stats_chart_, "draw", G_CALLBACK(on_stats_draw), this);
     gtk_box_pack_start(GTK_BOX(stats_page_), stats_chart_, FALSE, FALSE, 0);
 
-    stats_store_ = gtk_list_store_new(9, G_TYPE_STRING, G_TYPE_STRING,
+    GtkWidget *time_controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *time_title = gtk_label_new("Время суток:");
+    gtk_box_pack_start(GTK_BOX(time_controls), time_title, FALSE, FALSE, 0);
+    stats_time_metric_combo_ = gtk_combo_box_text_new();
+    for (const char *m : {"Рейтинг", "Ошибки, %", "EV loss", "Среднее место",
+                          "Match%"})
+        gtk_combo_box_text_append_text(
+            GTK_COMBO_BOX_TEXT(stats_time_metric_combo_), m);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(stats_time_metric_combo_), 0);
+    g_signal_connect(stats_time_metric_combo_, "changed",
+                     G_CALLBACK(on_stats_time_metric), this);
+    gtk_box_pack_start(GTK_BOX(time_controls), stats_time_metric_combo_, FALSE,
+                       FALSE, 0);
+    stats_time_mode4_ = gtk_toggle_button_new_with_label("4 интервала");
+    stats_time_mode24_ = gtk_toggle_button_new_with_label("24 часа");
+    gtk_style_context_add_class(gtk_widget_get_style_context(stats_time_mode4_),
+                                "chart-toggle");
+    gtk_style_context_add_class(gtk_widget_get_style_context(stats_time_mode4_),
+                                "scope");
+    gtk_style_context_add_class(gtk_widget_get_style_context(stats_time_mode24_),
+                                "chart-toggle");
+    gtk_style_context_add_class(gtk_widget_get_style_context(stats_time_mode24_),
+                                "scope");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(stats_time_mode4_), TRUE);
+    g_signal_connect(stats_time_mode4_, "toggled",
+                     G_CALLBACK(on_stats_time_mode), this);
+    g_signal_connect(stats_time_mode24_, "toggled",
+                     G_CALLBACK(on_stats_time_mode), this);
+    gtk_box_pack_start(GTK_BOX(time_controls), stats_time_mode4_, FALSE, FALSE,
+                       0);
+    gtk_box_pack_start(GTK_BOX(time_controls), stats_time_mode24_, FALSE, FALSE,
+                       0);
+    gtk_box_pack_start(GTK_BOX(stats_page_), time_controls, FALSE, FALSE, 0);
+    stats_time_chart_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(stats_time_chart_, -1, 165);
+    g_signal_connect(stats_time_chart_, "draw",
+                     G_CALLBACK(on_stats_time_draw), this);
+    gtk_box_pack_start(GTK_BOX(stats_page_), stats_time_chart_, FALSE, FALSE,
+                       0);
+
+    stats_store_ = gtk_list_store_new(11, G_TYPE_STRING, G_TYPE_STRING,
+                                      G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
@@ -1080,14 +1130,15 @@ void App::build_stats_page() {
     for (int c : stats_text_cols)
         gtk_tree_sortable_set_sort_func(stats_sort, c, sort_text_col,
                                         GINT_TO_POINTER(c), nullptr);
-    int stats_num_cols[] = {2, 3, 4, 5, 8};
+    int stats_num_cols[] = {2, 3, 4, 5, 8, 9, 10};
     for (int c : stats_num_cols)
         gtk_tree_sortable_set_sort_func(stats_sort, c, sort_num_col,
                                         GINT_TO_POINTER(c), nullptr);
     struct StatsCol { const char *title; int model_col; bool expand; int min_w; };
     const StatsCol stats_cols[] = {
         {"Дата", 0, false, 0},     {"Правило", 1, true, 0},
-        {"Место", 8, false, 55},   {"Рейтинг", 2, false, 0},
+        {"Место", 8, false, 55},   {"Удача", 9, false, 55},
+        {"Рейтинг", 2, false, 0},  {"Δ ср.", 10, false, 55},
         {"Match%", 3, false, 0},   {"Ошибки", 4, false, 0},
         {"EV loss", 5, false, 0},
     };
@@ -1264,6 +1315,9 @@ void App::load_settings() {
         if (t > 0) gtk_spin_button_set_value(GTK_SPIN_BUTTON(threads_spin_), t);
         gint pj = g_key_file_get_integer(kf, "options", "parallel_jobs", nullptr);
         if (pj >= 0) parallel_jobs_ = pj;
+        if (g_key_file_has_key(kf, "options", "review_all_players", nullptr))
+            review_all_players_ = g_key_file_get_boolean(
+                kf, "options", "review_all_players", nullptr);
         gboolean large = g_key_file_get_boolean(kf, "options", "large_tiles",
                                                 nullptr);
         large_tiles_ = large;
@@ -1334,6 +1388,8 @@ void App::save_settings() {
                                gtk_spin_button_get_value_as_int(
                                    GTK_SPIN_BUTTON(threads_spin_)));
     g_key_file_set_integer(kf, "options", "parallel_jobs", parallel_jobs_);
+    g_key_file_set_boolean(kf, "options", "review_all_players",
+                           review_all_players_);
     g_key_file_set_boolean(kf, "options", "large_tiles", large_tiles_);
     g_key_file_set_string(kf, "options", "player_name", player_name_.c_str());
     g_key_file_set_string(kf, "options", "proxy", proxy_.c_str());
@@ -1420,7 +1476,16 @@ void App::open_settings_dialog() {
 
     GtkWidget *large = gtk_check_button_new_with_label("Крупные тайлы");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(large), large_tiles_);
-    gtk_grid_attach(GTK_GRID(grid), large, 1, 6, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), large, 1, 6, 1, 1);
+    GtkWidget *all_players = gtk_check_button_new_with_label(
+        "Оценивать всех игроков (в 4 раза дольше)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(all_players),
+                                 review_all_players_);
+    gtk_widget_set_tooltip_text(
+        all_players,
+        "Считать рейтинг akochan для всех четырёх мест: нужен для удачи и "
+        "сравнения со столом. Каждая игра разбирается 4 раза.");
+    gtk_grid_attach(GTK_GRID(grid), all_players, 2, 6, 1, 1);
 
     GtkWidget *proxyl = gtk_label_new("Прокси:");
     gtk_label_set_xalign(GTK_LABEL(proxyl), 0.0);
@@ -1498,6 +1563,8 @@ void App::open_settings_dialog() {
         parallel_jobs_ =
             gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(parallel));
         large_tiles_ = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(large));
+        review_all_players_ =
+            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(all_players));
         tile_set_large(large_tiles_);
         player_name_ = trimmed(gtk_entry_get_text(GTK_ENTRY(nick)));
         proxy_ = trimmed(gtk_entry_get_text(GTK_ENTRY(proxy)));
@@ -1844,6 +1911,7 @@ void App::batch_start() {
         show_error("Очередь пуста.");
         return;
     }
+    batch_seats_mode_ = false;
     batch_total_ = paths.size();
     batch_processed_ = 0;
     batch_active_ = 0;
@@ -1863,6 +1931,7 @@ void App::batch_start() {
         args.push_back("--name");
         args.push_back(player_name_);
     }
+    if (review_all_players_) args.push_back("--all-players");
     for (const auto &p : paths) args.push_back(p);
     std::vector<const char *> argv;
     for (const auto &a : args) argv.push_back(a.c_str());
@@ -1959,6 +2028,56 @@ void App::on_batch_stdout(GObject *source, GAsyncResult *res,
         return;
     }
     std::string event = ev.value("event", "");
+    if (self->batch_seats_mode_) {
+        if (event == "start") {
+            self->batch_total_ = (size_t)ev.value("total", 0);
+            if (self->batch_label_)
+                gtk_label_set_text(
+                    GTK_LABEL(self->batch_label_),
+                    ("Дооценка игроков: игр " +
+                     std::to_string(self->batch_total_))
+                        .c_str());
+        } else if (event == "progress") {
+            double pct = ev.value("percent", 0.0);
+            int seat = ev.value("seat", 0);
+            int seats = ev.value("seats", 0);
+            std::string st = "Дооценка игроков: " +
+                             std::to_string((int)std::lround(pct)) + "%";
+            if (seats > 0)
+                st += " · место " + std::to_string(seat) + "/" +
+                      std::to_string(seats);
+            if (self->batch_label_)
+                gtk_label_set_text(GTK_LABEL(self->batch_label_), st.c_str());
+            if (self->stats_summary_)
+                gtk_label_set_text(GTK_LABEL(self->stats_summary_), st.c_str());
+        } else if (event == "file") {
+            std::string file = ev.value("file", "");
+            std::string status = ev.value("status", "");
+            if (status == "reviewing") {
+                std::string st = "Дооценка: " + base_name(file);
+                if (self->batch_label_)
+                    gtk_label_set_text(GTK_LABEL(self->batch_label_), st.c_str());
+                if (self->stats_summary_)
+                    gtk_label_set_text(GTK_LABEL(self->stats_summary_), st.c_str());
+            }
+        } else if (event == "log") {
+            std::string msg = ev.value("message", "");
+            if (!msg.empty()) self->batch_log_append(msg);
+        } else if (event == "summary") {
+            self->batch_active_ = 0;
+            std::string text = "Дооценка завершена: готово " +
+                               std::to_string(ev.value("done", 0)) +
+                               ", из кэша: " +
+                               std::to_string(ev.value("cached", 0)) +
+                               ", ошибок: " +
+                               std::to_string(ev.value("errors", 0));
+            if (self->batch_label_)
+                gtk_label_set_text(GTK_LABEL(self->batch_label_), text.c_str());
+        }
+        g_data_input_stream_read_line_async(stream, G_PRIORITY_DEFAULT, nullptr,
+                                            on_batch_stdout, self);
+        return;
+    }
     if (event == "progress") {
         std::string file = ev.value("file", "");
         int pct = (int)std::lround(ev.value("percent", 0.0) * 10.0);
@@ -2079,9 +2198,16 @@ void App::on_batch_wait(GObject *source, GAsyncResult *res, gpointer user_data) 
     }
     self->close_batch_job();
     self->batch_active_ = 0;
+    bool was_seats = self->batch_seats_mode_;
+    self->batch_seats_mode_ = false;
     self->batch_refresh_progress();
     gtk_widget_set_sensitive(self->batch_start_button_, TRUE);
     gtk_widget_set_sensitive(self->batch_stop_button_, FALSE);
+    if (was_seats) {
+        self->load_stats();
+        self->load_overview();
+        self->load_library();
+    }
 }
 
 bool App::maybe_use_cache(int player, const std::string &filter,
@@ -2501,12 +2627,18 @@ void App::load_overview() {
     double place_avg = s.value("place_avg", 0.0);
     auto pct = [](double n, double d) { return d > 0.0 ? 100.0 * n / d : 0.0; };
 
+    nlohmann::json ins = nlohmann::json::object();
+    if (j.contains("insights") && j["insights"].is_object())
+        ins = j["insights"];
+    int seats_covered = ins.value("seats_covered_games", 0);
     if (overview_subtitle_) {
         std::ostringstream sub;
         sub << (player_name_.empty() ? "Все игроки"
                                      : ("Игрок: " + player_name_))
             << " · полных игр: " << games;
         if (parsed < games) sub << " · учтено логов: " << parsed;
+        if (seats_covered < games)
+            sub << " · все игроки оценены: " << seats_covered << "/" << games;
         gtk_label_set_text(GTK_LABEL(overview_subtitle_), sub.str().c_str());
     }
 
@@ -2549,6 +2681,38 @@ void App::load_overview() {
     int decisions = s.value("decisions", 0);
     set_kpi(6, buf, decisions > 0 ? (std::to_string(decisions) + " решений")
                                    : "нет решений");
+
+    double recent10 = ins.value("rating_recent10", 0.0);
+    double rating_avg = s.value("rating_avg", 0.0);
+    std::snprintf(buf, sizeof(buf), "%.1f", recent10);
+    {
+        char sub[64];
+        std::snprintf(sub, sizeof(sub), "всего %.1f (%+.1f)", rating_avg,
+                      recent10 - rating_avg);
+        set_kpi(7, games > 0 ? buf : "—", games > 0 ? sub : "нет игр");
+    }
+    int luck_games = ins.value("luck_games", 0);
+    if (luck_games > 0) {
+        double luck_avg = ins.value("luck_avg", 0.0);
+        std::snprintf(buf, sizeof(buf), "%+.2f", luck_avg);
+        char sub[80];
+        std::snprintf(sub, sizeof(sub), "ожид. %.2f · факт %.2f",
+                      ins.value("expected_place_avg", 0.0),
+                      ins.value("actual_place_avg", 0.0));
+        set_kpi(8, buf, sub);
+    } else {
+        set_kpi(8, "—", seats_covered > 0 ? "мало данных" : "нужна оценка всех");
+    }
+    if (seats_covered > 0) {
+        double vs = ins.value("vs_field_avg", 0.0);
+        std::snprintf(buf, sizeof(buf), "%+.1f", vs);
+        char sub[80];
+        std::snprintf(sub, sizeof(sub), "соперники: %.1f",
+                      ins.value("opp_rating_avg", 0.0));
+        set_kpi(9, buf, sub);
+    } else {
+        set_kpi(9, "—", "нужна оценка всех");
+    }
 
     auto make_donut = [&](int idx, const char *title,
                           const std::string &center_value,
@@ -2670,6 +2834,13 @@ void App::load_stats() {
             if (s["place_counts"][i].is_number())
                 stats_place_counts_[i + 1] = s["place_counts"][i].get<int>();
     }
+    nlohmann::json ins = nlohmann::json::object();
+    if (j.contains("insights") && j["insights"].is_object())
+        ins = j["insights"];
+    stats_games_total_ = s.value("games", 0);
+    stats_seats_covered_ = ins.value("seats_covered_games", 0);
+    int time_known = ins.value("time_known_games", 0);
+
     std::ostringstream summary;
     summary << "<b>Игр:</b> " << s.value("games", 0)
             << " · <b>Решений:</b> " << s.value("decisions", 0)
@@ -2687,7 +2858,25 @@ void App::load_stats() {
                 << "/" << stats_place_counts_[4] << " (ср. " << avg_buf
                 << ")";
     }
+    summary << " · <b>Все игроки:</b> " << stats_seats_covered_ << "/"
+            << stats_games_total_ << " · <b>Время:</b> " << time_known << "/"
+            << stats_games_total_;
     gtk_label_set_markup(GTK_LABEL(stats_summary_), summary.str().c_str());
+    if (stats_backfill_button_ && !batch_proc_) {
+        if (stats_seats_covered_ < stats_games_total_) {
+            std::string lbl = "Дооценить игроков (" +
+                              std::to_string(stats_games_total_ -
+                                             stats_seats_covered_) +
+                              ")";
+            gtk_button_set_label(GTK_BUTTON(stats_backfill_button_),
+                                 lbl.c_str());
+            gtk_widget_set_sensitive(stats_backfill_button_, TRUE);
+        } else {
+            gtk_button_set_label(GTK_BUTTON(stats_backfill_button_),
+                                 "Все игроки оценены");
+            gtk_widget_set_sensitive(stats_backfill_button_, FALSE);
+        }
+    }
 
     gtk_list_store_clear(stats_store_);
     for (const auto &g : j["games"]) {
@@ -2703,14 +2892,71 @@ void App::load_stats() {
         std::string place = "—";
         if (g.contains("place") && g["place"].is_number_integer())
             place = std::to_string(g["place"].get<int>());
+        std::string luck = "—";
+        if (g.contains("luck") && g["luck"].is_number()) {
+            char lb[32];
+            std::snprintf(lb, sizeof(lb), "%+.2f", g["luck"].get<double>());
+            luck = lb;
+        }
+        std::string delta = "—";
+        if (g.contains("rating_delta") && g["rating_delta"].is_number()) {
+            char db[32];
+            std::snprintf(db, sizeof(db), "%+.1f",
+                          g["rating_delta"].get<double>());
+            delta = db;
+        }
         std::string tooltip = "Двойной клик — открыть анализ\n" + raw_rule;
+        if (g.contains("expected_place") && g["expected_place"].is_number()) {
+            char eb[64];
+            std::snprintf(eb, sizeof(eb), "\nОжидаемое место: %.2f",
+                          g["expected_place"].get<double>());
+            tooltip += eb;
+        }
+        if (g.contains("opp_rating_avg") && g["opp_rating_avg"].is_number()) {
+            char ob[64];
+            std::snprintf(ob, sizeof(ob), "\nСредний рейтинг соперников: %.1f",
+                          g["opp_rating_avg"].get<double>());
+            tooltip += ob;
+        }
+        if (g.contains("played_local") && g["played_local"].is_string()) {
+            tooltip += "\nМестное время: " + g["played_local"].get<std::string>();
+        } else if (g.contains("hour_local") &&
+                   g["hour_local"].is_number_integer()) {
+            char hb[48];
+            std::snprintf(hb, sizeof(hb), "\nМестное время: %02d:00",
+                          g["hour_local"].get<int>());
+            tooltip += hb;
+        }
+        if (g.contains("seats") && g["seats"].is_array() &&
+            !g["seats"].empty()) {
+            tooltip += "\nРейтинги игроков:";
+            for (const auto &st : g["seats"]) {
+                char sb[128];
+                std::string nm = st.value("name", "—");
+                if (nm.empty()) nm = "—";
+                if (st.contains("rating") && st["rating"].is_number()) {
+                    std::snprintf(sb, sizeof(sb), "\n  %s — %.1f",
+                                  nm.c_str(), st["rating"].get<double>());
+                    tooltip += sb;
+                    if (st.contains("place") &&
+                        st["place"].is_number_integer()) {
+                        std::snprintf(sb, sizeof(sb), " (%d-е)",
+                                      st["place"].get<int>());
+                        tooltip += sb;
+                    }
+                }
+            }
+        }
+        std::string date_shown = g.value("played_local", "");
+        if (date_shown.empty()) date_shown = g.value("played_at", "");
         gtk_list_store_set(stats_store_, &it, 0,
-                           g.value("played_at", "").c_str(), 1,
+                           date_shown.c_str(), 1,
                            rule.c_str(), 2, rating.c_str(), 3,
                            match.c_str(), 4, errors.c_str(), 5, ev.c_str(), 6,
                            tooltip.c_str(), 7,
                            g.value("cache_key", "").c_str(), 8,
-                           place.c_str(), -1);
+                           place.c_str(), 9, luck.c_str(), 10, delta.c_str(),
+                           -1);
     }
     for (auto &v : stats_chart_bars_) v.clear();
     auto pct_of = [](int entries, int agree) {
@@ -2754,9 +3000,11 @@ void App::load_stats() {
     }
 
     auto &jb = stats_chart_bars_[STATS_SCOPE_JUNME];
-    jb.push_back({"1–6", 0, 0, 0, 0, false});
-    jb.push_back({"7–12", 0, 0, 0, 0, false});
-    jb.push_back({"13+", 0, 0, 0, 0, false});
+    for (const char *lbl : {"1-6", "7-12", "13+"}) {
+        StatsChartBar b;
+        b.label = lbl;
+        jb.push_back(b);
+    }
     for (const auto &k : j["by_junme"]) {
         int junme = k.value("junme", 0);
         int bi = junme <= 6 ? 0 : (junme <= 12 ? 1 : 2);
@@ -2822,8 +3070,50 @@ void App::load_stats() {
         rb.push_back(std::move(b));
     }
 
+    for (auto &v : stats_time_bars_) v.clear();
+    static const char *daypart_labels[4] = {"Утро", "День", "Вечер", "Ночь"};
+    static const char *daypart_keys[4] = {"morning", "day", "evening",
+                                          "night"};
+    stats_time_bars_[0].resize(4);
+    for (int i = 0; i < 4; i++) stats_time_bars_[0][i].label = daypart_labels[i];
+    if (j.contains("by_daypart") && j["by_daypart"].is_array()) {
+        for (const auto &d : j["by_daypart"]) {
+            std::string key = d.value("daypart", "");
+            for (int i = 0; i < 4; i++) {
+                if (key != daypart_keys[i]) continue;
+                auto &b = stats_time_bars_[0][i];
+                b.entries = d.value("games", 0);
+                b.rating = d.value("rating_avg", 0.0);
+                b.match_pct = d.value("match_pct", 0.0);
+                b.ev_loss = d.value("ev_loss_avg", 0.0);
+                b.error_pct = d.value("error_pct", 0.0);
+                b.place_avg = d.value("place_avg", 0.0);
+                b.has = b.entries > 0;
+                break;
+            }
+        }
+    }
+    stats_time_bars_[1].resize(24);
+    for (int h = 0; h < 24; h++)
+        stats_time_bars_[1][h].label = std::to_string(h);
+    if (j.contains("by_hour") && j["by_hour"].is_array()) {
+        for (const auto &d : j["by_hour"]) {
+            int h = d.value("hour", -1);
+            if (h < 0 || h >= 24) continue;
+            auto &b = stats_time_bars_[1][h];
+            b.entries = d.value("games", 0);
+            b.rating = d.value("rating_avg", 0.0);
+            b.match_pct = d.value("match_pct", 0.0);
+            b.ev_loss = d.value("ev_loss_avg", 0.0);
+            b.error_pct = d.value("error_pct", 0.0);
+            b.place_avg = d.value("place_avg", 0.0);
+            b.has = b.entries > 0;
+        }
+    }
+
     sync_stats_chart_controls();
     if (stats_chart_) gtk_widget_queue_draw(stats_chart_);
+    if (stats_time_chart_) gtk_widget_queue_draw(stats_time_chart_);
 }
 
 void App::sync_stats_chart_controls() {
@@ -2872,6 +3162,267 @@ void App::on_stats_scope_toggled(GtkToggleButton *button, gpointer user_data) {
     self->stats_scope_ = scope;
     self->sync_stats_chart_controls();
     if (self->stats_chart_) gtk_widget_queue_draw(self->stats_chart_);
+}
+
+void App::on_stats_time_metric(GtkComboBox *combo, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self) return;
+    self->stats_time_metric_ = std::clamp(gtk_combo_box_get_active(combo), 0, 4);
+    if (self->stats_time_chart_)
+        gtk_widget_queue_draw(self->stats_time_chart_);
+}
+
+void App::on_stats_time_mode(GtkToggleButton *button, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self) return;
+    if (gtk_toggle_button_get_active(button)) {
+        self->stats_time_mode_ = (button == GTK_TOGGLE_BUTTON(self->stats_time_mode24_))
+                                     ? 1
+                                     : 0;
+    }
+    if (self->stats_time_mode4_ && self->stats_time_mode24_) {
+        bool m4 = self->stats_time_mode_ == 0;
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->stats_time_mode4_)) != m4)
+            gtk_toggle_button_set_active(
+                GTK_TOGGLE_BUTTON(self->stats_time_mode4_), m4);
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->stats_time_mode24_)) == m4)
+            gtk_toggle_button_set_active(
+                GTK_TOGGLE_BUTTON(self->stats_time_mode24_), !m4);
+    }
+    if (self->stats_time_chart_)
+        gtk_widget_queue_draw(self->stats_time_chart_);
+}
+
+gboolean App::on_stats_time_draw(GtkWidget *widget, cairo_t *cr,
+                                 gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self) return FALSE;
+    GtkAllocation alloc;
+    gtk_widget_get_allocation(widget, &alloc);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    const auto &bars = self->stats_time_bars_[self->stats_time_mode_];
+    const int n = (int)bars.size();
+    const int metric = self->stats_time_metric_;
+    const double left = 46, top = 26, bottom = self->stats_time_mode_ == 0 ? 36 : 26;
+    const double right = 12;
+    double plot_w = alloc.width - left - right;
+    double plot_h = alloc.height - top - bottom;
+    if (plot_w < 20 || plot_h < 20 || n <= 0) return FALSE;
+
+    auto bar_value = [&](const StatsChartBar &b) -> double {
+        switch (metric) {
+            case 0: return b.rating;
+            case 1: return b.error_pct;
+            case 2: return b.ev_loss;
+            case 3: return b.place_avg;
+            default: return b.match_pct;
+        }
+    };
+    double maxv = 0.0;
+    int total_games = 0;
+    for (const auto &b : bars) {
+        if (!b.has) continue;
+        total_games += b.entries;
+        maxv = std::max(maxv, bar_value(b));
+    }
+    double top_value = 100.0;
+    if (metric == 3) {
+        top_value = 4.0;
+    } else if (metric == 1 || metric == 2) {
+        if (maxv <= 0.0) {
+            top_value = 1.0;
+        } else {
+            double raw = maxv / 5.0;
+            double mag = std::pow(10.0, std::floor(std::log10(raw)));
+            double norm = raw / mag;
+            static const double nices[] = {1.0, 1.5, 2.0, 2.5, 3.0,
+                                           4.0, 5.0, 6.0, 8.0, 10.0};
+            double nice = 10.0;
+            for (double c : nices) {
+                if (norm <= c + 1e-9) {
+                    nice = c;
+                    break;
+                }
+            }
+            top_value = nice * mag * 5.0;
+        }
+    }
+    static const char *metric_titles[] = {"Рейтинг", "Ошибки", "EV loss",
+                                          "Среднее место", "Match%"};
+    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 10.0);
+    cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+    std::string title = std::string("Время суток (местное) · ") +
+                        metric_titles[std::clamp(metric, 0, 4)];
+    if (total_games <= 0) {
+        cairo_set_font_size(cr, 12.0);
+        cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+        cairo_move_to(cr, left + 20, top + plot_h / 2.0);
+        cairo_show_text(cr, "Нет данных о времени суток");
+        return FALSE;
+    }
+    cairo_move_to(cr, left, 15.0);
+    cairo_show_text(cr, title.c_str());
+
+    for (int i = 0; i <= 4; i++) {
+        double y = top + plot_h * (1.0 - i / 4.0);
+        cairo_set_source_rgb(cr, i == 0 ? 0.45 : 0.82, i == 0 ? 0.45 : 0.82,
+                             i == 0 ? 0.45 : 0.82);
+        cairo_move_to(cr, left, y);
+        cairo_line_to(cr, alloc.width - right, y);
+        cairo_stroke(cr);
+        char lbl[32];
+        double value = top_value * i / 4.0;
+        double step = top_value / 4.0;
+        if (metric == 3)
+            std::snprintf(lbl, sizeof(lbl), "%.1f", value);
+        else if (metric == 0 || metric == 4)
+            std::snprintf(lbl, sizeof(lbl), "%.0f", value);
+        else if (step < 1.0)
+            std::snprintf(lbl, sizeof(lbl), "%.2f", value);
+        else
+            std::snprintf(lbl, sizeof(lbl), "%.1f", value);
+        cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, lbl, &ext);
+        cairo_move_to(cr, left - 6 - ext.width, y + 3.0);
+        cairo_show_text(cr, lbl);
+    }
+
+    double r = 0.16, g = 0.55, bcol = 0.36;
+    if (metric == 1) {
+        r = 0.78; g = 0.27; bcol = 0.22;
+    } else if (metric == 2) {
+        r = 0.84; g = 0.49; bcol = 0.17;
+    } else if (metric == 3) {
+        r = 0.22; g = 0.42; bcol = 0.68;
+    } else if (metric == 4) {
+        r = 0.13; g = 0.45; bcol = 0.75;
+    }
+    double w = plot_w / (double)n;
+    double pad = std::min(3.0, w * 0.16);
+    for (int i = 0; i < n; i++) {
+        const auto &bar = bars[i];
+        if (!bar.has) continue;
+        double value = bar_value(bar);
+        double frac = std::clamp(value / top_value, 0.0, 1.0);
+        double bh = plot_h * frac;
+        double x = left + i * w + pad;
+        double bw = std::max(1.0, w - 2.0 * pad);
+        cairo_set_source_rgb(cr, r, g, bcol);
+        cairo_rectangle(cr, x, top + plot_h - bh, bw, bh);
+        cairo_fill(cr);
+        if (self->stats_time_mode_ == 0) {
+            char val[32];
+            if (metric == 1 || metric == 4)
+                std::snprintf(val, sizeof(val), "%.1f%%", value);
+            else if (metric == 2 || metric == 3)
+                std::snprintf(val, sizeof(val), "%.2f", value);
+            else
+                std::snprintf(val, sizeof(val), "%.1f", value);
+            cairo_text_extents_t ext;
+            cairo_set_source_rgb(cr, 0.20, 0.20, 0.20);
+            cairo_set_font_size(cr, 9.0);
+            cairo_text_extents(cr, val, &ext);
+            double tx = left + i * w + w / 2.0 - ext.width / 2.0;
+            double ty = std::max(top + 9.0, top + plot_h - bh - 4.0);
+            cairo_move_to(cr, tx, ty);
+            cairo_show_text(cr, val);
+        }
+    }
+
+    cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+    cairo_set_font_size(cr, 9.0);
+    if (self->stats_time_mode_ == 0) {
+        for (int i = 0; i < n; i++) {
+            const auto &bar = bars[i];
+            cairo_text_extents_t ext;
+            cairo_text_extents(cr, bar.label.c_str(), &ext);
+            double cx = left + i * w + w / 2.0;
+            cairo_move_to(cr, cx - ext.width / 2.0, alloc.height - 20.0);
+            cairo_show_text(cr, bar.label.c_str());
+            char cnt[32];
+            std::snprintf(cnt, sizeof(cnt), "%d игр", bar.entries);
+            cairo_set_source_rgb(cr, 0.48, 0.48, 0.48);
+            cairo_text_extents(cr, cnt, &ext);
+            cairo_move_to(cr, cx - ext.width / 2.0, alloc.height - 7.0);
+            cairo_show_text(cr, cnt);
+            cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            if (i % 3 != 0) continue;
+            std::string lbl = std::to_string(i);
+            cairo_text_extents_t ext;
+            cairo_text_extents(cr, lbl.c_str(), &ext);
+            double cx = left + i * w + w / 2.0;
+            cairo_move_to(cr, cx - ext.width / 2.0, alloc.height - 9.0);
+            cairo_show_text(cr, lbl.c_str());
+        }
+    }
+    return FALSE;
+}
+
+void App::on_stats_backfill(GtkButton *, gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (self) self->start_seats_backfill();
+}
+
+void App::start_seats_backfill() {
+    if (batch_proc_ || majsoul_proc_) {
+        show_error("Дождитесь завершения текущего разбора или скачивания.");
+        return;
+    }
+    std::string cli = default_mr_batch();
+    if (!exists(cli)) {
+        show_error("Не найден mr-batch.exe. Соберите tools/mr-batch.");
+        return;
+    }
+    std::vector<std::string> args = {cli, "seats", "--missing", "--json",
+                                     "--jobs", std::to_string(effective_jobs())};
+    if (threads_spin_) {
+        args.push_back("--threads");
+        args.push_back(std::to_string(gtk_spin_button_get_value_as_int(
+            GTK_SPIN_BUTTON(threads_spin_))));
+    }
+    std::vector<const char *> argv;
+    for (const auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+    GError *err = nullptr;
+    GSubprocessLauncher *launcher =
+        g_subprocess_launcher_new((GSubprocessFlags)(
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE));
+    batch_proc_ = g_subprocess_launcher_spawnv(launcher, argv.data(), &err);
+    g_object_unref(launcher);
+    if (!batch_proc_) {
+        std::string msg = err ? err->message : "не удалось запустить mr-batch";
+        if (err) g_error_free(err);
+        show_error(msg);
+        return;
+    }
+    {
+        const char *ident = g_subprocess_get_identifier(batch_proc_);
+        int pid = ident ? std::atoi(ident) : 0;
+        if (pid > 0) attach_batch_job(pid);
+    }
+    batch_seats_mode_ = true;
+    batch_total_ = 0;
+    batch_processed_ = 0;
+    batch_active_ = 0;
+    if (stats_backfill_button_)
+        gtk_widget_set_sensitive(stats_backfill_button_, FALSE);
+    if (batch_label_)
+        gtk_label_set_text(GTK_LABEL(batch_label_), "Дооценка игроков…");
+    gtk_widget_set_sensitive(batch_stop_button_, TRUE);
+    GInputStream *pipe = g_subprocess_get_stdout_pipe(batch_proc_);
+    batch_stream_ = g_data_input_stream_new(pipe);
+    g_data_input_stream_set_newline_type(batch_stream_,
+                                         G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    g_data_input_stream_read_line_async(batch_stream_, G_PRIORITY_DEFAULT,
+                                        nullptr, on_batch_stdout, this);
+    g_subprocess_wait_async(batch_proc_, nullptr, on_batch_wait, this);
 }
 
 static void overview_round_rect(cairo_t *cr, double x, double y, double w,
