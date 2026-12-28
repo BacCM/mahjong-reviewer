@@ -5436,6 +5436,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     majsoul_failed_ = 0;
     majsoul_unavailable_ = 0;
     majsoul_unavailable_skipped_ = 0;
+    majsoul_rate_limited_ = false;
     majsoul_error_.clear();
     majsoul_warning_.clear();
     majsoul_proc_done_ = false;
@@ -5570,6 +5571,14 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
             set_status("Предупреждение: " + w);
             dbg("majsoul warning: " + w);
         }
+    } else if (event == "rate_limit") {
+        std::string e = ev.value("error", "");
+        self->majsoul_rate_limited_ = true;
+        self->batch_log_append(
+            "Превышен лимит получения логов Mahjong Soul (540). "
+            "Загрузка остановлена; повторите позже." +
+            (e.empty() ? std::string() : (" [" + e + "]")));
+        set_status("Лимит получения логов — остановлено");
     } else if (event == "unavailable") {
         std::string e = ev.value("error", "");
         std::string uuid = ev.value("uuid", "");
@@ -5603,9 +5612,11 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         int errors = ev.value("errors", 0);
         int unavailable = ev.value("unavailable", 0);
         int unavailable_skipped = ev.value("unavailable_skipped", 0);
+        bool rate_limited = ev.value("rate_limited", false);
         self->majsoul_failed_ = (size_t)errors;
         self->majsoul_unavailable_ = (size_t)unavailable;
         self->majsoul_unavailable_skipped_ = (size_t)unavailable_skipped;
+        self->majsoul_rate_limited_ = rate_limited;
         std::string msg = "Итог: найдено " + std::to_string(self->majsoul_total_) +
                           " · уже было " + std::to_string(skipped) +
                           " · скачано " + std::to_string(saved) +
@@ -5616,6 +5627,8 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         if (unavailable_skipped > 0)
             msg += " (пропущено известных: " +
                    std::to_string(unavailable_skipped) + ")";
+        if (rate_limited)
+            msg += " · остановлено по лимиту (540)";
         self->batch_log_append(msg);
         set_status(msg);
     }
@@ -5676,7 +5689,8 @@ void App::maybe_finish_majsoul() {
         end << "END total=" << majsoul_total_ << " skipped=" << majsoul_skipped_
             << " added=" << majsoul_added_ << " failed=" << majsoul_failed_
             << " unavailable=" << majsoul_unavailable_
-            << " unavailable_skipped=" << majsoul_unavailable_skipped_;
+            << " unavailable_skipped=" << majsoul_unavailable_skipped_
+            << " rate_limited=" << (majsoul_rate_limited_ ? 1 : 0);
         append_majsoul_log(end.str());
     }
     std::ostringstream counts;
@@ -5688,6 +5702,8 @@ void App::maybe_finish_majsoul() {
         majsoul_unavailable_ + majsoul_unavailable_skipped_;
     if (unavailable_total > 0)
         counts << " · недоступно: " << unavailable_total;
+    if (majsoul_rate_limited_)
+        counts << " · остановлено по лимиту (540)";
     if (majsoul_added_ == 0 && (majsoul_failed_ > 0 || !majsoul_error_.empty())) {
         std::string err = majsoul_error_.empty() ? "не удалось сохранить новые игры"
                                                   : majsoul_error_;
@@ -5718,9 +5734,17 @@ void App::maybe_finish_majsoul() {
         if (majsoul_warning_.empty()) majsoul_warning_ = extra;
         else majsoul_warning_ += "\n" + extra;
     }
+    if (majsoul_rate_limited_) {
+        std::string extra =
+            "Mahjong Soul: превышен лимит получения логов на аккаунте-загрузчике "
+            "(ошибка 540). Уже скачанное сохранено; повторите загрузку позже.\n" +
+            counts.str() + "\nЖурнал: " + log_path;
+        if (majsoul_warning_.empty()) majsoul_warning_ = extra;
+        else majsoul_warning_ = extra + "\n" + majsoul_warning_;
+    }
     if (majsoul_unavailable_ > 0) {
         std::string extra =
-            "Недоступно на сервере (старые записи, ошибка 540/541): " +
+            "Недоступно на сервере (старые записи, ошибка 541): " +
             std::to_string(majsoul_unavailable_) + "\nЖурнал: " + log_path;
         if (majsoul_warning_.empty()) majsoul_warning_ = extra;
         else majsoul_warning_ += "\n" + extra;

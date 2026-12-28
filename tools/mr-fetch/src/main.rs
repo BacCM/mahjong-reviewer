@@ -504,8 +504,12 @@ fn extract_uuid(input: &str) -> Option<String> {
     None
 }
 
-fn is_permanent_record_error(e: &str) -> bool {
-    e.contains("fetchGameRecord error 540") || e.contains("fetchGameRecord error 541")
+fn is_rate_limit_error(e: &str) -> bool {
+    e.contains("fetchGameRecord error 540")
+}
+
+fn is_unavailable_error(e: &str) -> bool {
+    e.contains("fetchGameRecord error 541")
 }
 
 fn unavailable_path() -> PathBuf {
@@ -524,8 +528,13 @@ fn read_unavailable() -> Vec<(String, String, u64)> {
         }
         let mut parts = t.split_whitespace();
         let Some(uuid) = parts.next() else { continue };
-        let code = parts.next().unwrap_or("540").to_string();
+        let code = parts.next().unwrap_or("541").to_string();
         let ts = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        // 540 is a temporary account rate limit, not an unavailable record:
+        // ignore old entries created by previous versions.
+        if code == "540" {
+            continue;
+        }
         if extract_uuid(uuid).is_some() {
             out.push((uuid.to_lowercase(), code, ts));
         }
@@ -557,7 +566,10 @@ fn write_unavailable(entries: &[(String, String, u64)]) -> Result<(), String> {
 }
 
 fn mark_unavailable(uuid: &str, err: &str) {
-    let code = if err.contains("541") { "541" } else { "540" };
+    if is_rate_limit_error(err) {
+        return;
+    }
+    let code = "541";
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -926,6 +938,8 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut failures = 0usize;
     let mut unavailable = 0usize;
     let mut unavailable_skipped = 0usize;
+    let mut rate_limited = false;
+    let mut rate_limit_error = String::new();
     let mut saved = 0usize;
     let mut skipped = 0usize;
     let mut network_count = 0usize;
@@ -934,7 +948,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     } else {
         read_unavailable()
     };
-    for (idx, uuid) in uuids.iter().enumerate() {
+    'uuids: for (idx, uuid) in uuids.iter().enumerate() {
         let path = if uuids.len() == 1 {
             if let Some(o) = &out_arg {
                 PathBuf::from(o)
@@ -993,7 +1007,25 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         let (head, body) = match gw.as_mut().unwrap().fetch_game_record(uuid) {
             Ok(v) => v,
             Err(first_err) => {
-                if is_permanent_record_error(&first_err) {
+                if is_rate_limit_error(&first_err) {
+                    rate_limited = true;
+                    rate_limit_error = first_err.clone();
+                    if json_mode {
+                        emit_json(json!({
+                            "event":"rate_limit","uuid": uuid, "error": first_err
+                        }));
+                        emit_json(json!({
+                            "event":"log","stage":"rate_limit",
+                            "message": "Превышен лимит получения логов Mahjong Soul (540). Загрузка остановлена; повторите позже."
+                        }));
+                    } else {
+                        eprintln!(
+                            "{uuid}: превышен лимит получения логов Mahjong Soul (540); загрузка остановлена"
+                        );
+                    }
+                    break 'uuids;
+                }
+                if is_unavailable_error(&first_err) {
                     unavailable += 1;
                     mark_unavailable(uuid, &first_err);
                     if json_mode {
@@ -1019,7 +1051,25 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 match gw.as_mut().unwrap().fetch_game_record(uuid) {
                     Ok(v) => v,
                     Err(second_err) => {
-                        if is_permanent_record_error(&second_err) {
+                        if is_rate_limit_error(&second_err) {
+                            rate_limited = true;
+                            rate_limit_error = second_err.clone();
+                            if json_mode {
+                                emit_json(json!({
+                                    "event":"rate_limit","uuid": uuid, "error": second_err
+                                }));
+                                emit_json(json!({
+                                    "event":"log","stage":"rate_limit",
+                                    "message": "Превышен лимит получения логов Mahjong Soul (540). Загрузка остановлена; повторите позже."
+                                }));
+                            } else {
+                                eprintln!(
+                                    "{uuid}: превышен лимит получения логов Mahjong Soul (540); загрузка остановлена"
+                                );
+                            }
+                            break 'uuids;
+                        }
+                        if is_unavailable_error(&second_err) {
                             unavailable += 1;
                             mark_unavailable(uuid, &second_err);
                             if json_mode {
@@ -1098,7 +1148,9 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
             "event":"summary","total": uuids.len(),
             "saved": saved, "skipped": skipped, "errors": failures,
             "unavailable": unavailable,
-            "unavailable_skipped": unavailable_skipped
+            "unavailable_skipped": unavailable_skipped,
+            "rate_limited": rate_limited,
+            "rate_limit_error": rate_limit_error
         }));
     }
     if failures > 0 {

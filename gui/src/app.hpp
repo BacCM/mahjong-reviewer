@@ -381,6 +381,7 @@ private:
     size_t majsoul_failed_ = 0;
     size_t majsoul_unavailable_ = 0;
     size_t majsoul_unavailable_skipped_ = 0;
+    bool majsoul_rate_limited_ = false;
     std::string majsoul_error_;
     std::string majsoul_warning_;
     std::string majsoul_status_;
