@@ -1108,12 +1108,19 @@ void App::build_stats_page() {
     gtk_box_pack_start(GTK_BOX(time_controls), stats_time_mode24_, FALSE, FALSE,
                        0);
     gtk_box_pack_start(GTK_BOX(stats_page_), time_controls, FALSE, FALSE, 0);
+    GtkWidget *charts_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     stats_time_chart_ = gtk_drawing_area_new();
     gtk_widget_set_size_request(stats_time_chart_, -1, 165);
+    gtk_widget_set_hexpand(stats_time_chart_, TRUE);
     g_signal_connect(stats_time_chart_, "draw",
                      G_CALLBACK(on_stats_time_draw), this);
-    gtk_box_pack_start(GTK_BOX(stats_page_), stats_time_chart_, FALSE, FALSE,
-                       0);
+    gtk_box_pack_start(GTK_BOX(charts_row), stats_time_chart_, TRUE, TRUE, 0);
+    stats_luck_chart_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(stats_luck_chart_, 360, 165);
+    g_signal_connect(stats_luck_chart_, "draw",
+                     G_CALLBACK(on_stats_luck_draw), this);
+    gtk_box_pack_start(GTK_BOX(charts_row), stats_luck_chart_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(stats_page_), charts_row, FALSE, FALSE, 0);
 
     stats_store_ = gtk_list_store_new(11, G_TYPE_STRING, G_TYPE_STRING,
                                       G_TYPE_STRING, G_TYPE_STRING,
@@ -2839,6 +2846,11 @@ void App::load_stats() {
         ins = j["insights"];
     stats_games_total_ = s.value("games", 0);
     stats_seats_covered_ = ins.value("seats_covered_games", 0);
+    stats_luck_avg_ = ins.value("luck_avg", 0.0);
+    stats_luck_games_ = ins.value("luck_games", 0);
+    stats_luck_scale_ = 0.0;
+    if (ins.contains("luck_model") && ins["luck_model"].is_object())
+        stats_luck_scale_ = ins["luck_model"].value("scale", 0.0);
     int time_known = ins.value("time_known_games", 0);
 
     std::ostringstream summary;
@@ -2907,10 +2919,35 @@ void App::load_stats() {
         }
         std::string tooltip = "Двойной клик — открыть анализ\n" + raw_rule;
         if (g.contains("expected_place") && g["expected_place"].is_number()) {
-            char eb[64];
+            char eb[96];
             std::snprintf(eb, sizeof(eb), "\nОжидаемое место: %.2f",
                           g["expected_place"].get<double>());
             tooltip += eb;
+            if (g.contains("luck") && g["luck"].is_number()) {
+                std::snprintf(eb, sizeof(eb), " (удача %+.2f)",
+                              g["luck"].get<double>());
+                tooltip += eb;
+            }
+        }
+        if (g.contains("place_probs") && g["place_probs"].is_array() &&
+            !g["place_probs"].empty()) {
+            tooltip += "\nШансы мест:";
+            const auto &pp = g["place_probs"];
+            for (size_t i = 0; i < pp.size(); i++) {
+                if (!pp[i].is_number()) continue;
+                char pb[32];
+                std::snprintf(pb, sizeof(pb), " %d-е %.0f%%", (int)i + 1,
+                              pp[i].get<double>() * 100.0);
+                tooltip += pb;
+            }
+        }
+        if (g.contains("actual_place_prob") &&
+            g["actual_place_prob"].is_number()) {
+            char ab[64];
+            std::snprintf(ab, sizeof(ab),
+                          "\nВероятность фактического места: %.0f%%",
+                          g["actual_place_prob"].get<double>() * 100.0);
+            tooltip += ab;
         }
         if (g.contains("opp_rating_avg") && g["opp_rating_avg"].is_number()) {
             char ob[64];
@@ -3111,9 +3148,21 @@ void App::load_stats() {
         }
     }
 
+    stats_luck_bins_.clear();
+    if (j.contains("luck_histogram") && j["luck_histogram"].is_array()) {
+        for (const auto &b : j["luck_histogram"]) {
+            StatsLuckBin bin;
+            bin.label = b.value("label", "");
+            bin.games = b.value("games", 0);
+            bin.percent = b.value("percent", 0.0);
+            stats_luck_bins_.push_back(std::move(bin));
+        }
+    }
+
     sync_stats_chart_controls();
     if (stats_chart_) gtk_widget_queue_draw(stats_chart_);
     if (stats_time_chart_) gtk_widget_queue_draw(stats_time_chart_);
+    if (stats_luck_chart_) gtk_widget_queue_draw(stats_luck_chart_);
 }
 
 void App::sync_stats_chart_controls() {
@@ -3361,6 +3410,110 @@ gboolean App::on_stats_time_draw(GtkWidget *widget, cairo_t *cr,
             cairo_move_to(cr, cx - ext.width / 2.0, alloc.height - 9.0);
             cairo_show_text(cr, lbl.c_str());
         }
+    }
+    return FALSE;
+}
+
+gboolean App::on_stats_luck_draw(GtkWidget *widget, cairo_t *cr,
+                                 gpointer user_data) {
+    App *self = static_cast<App *>(user_data);
+    if (!self) return FALSE;
+    GtkAllocation alloc;
+    gtk_widget_get_allocation(widget, &alloc);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    const double left = 34, top = 38, bottom = 40, right = 10;
+    double plot_w = alloc.width - left - right;
+    double plot_h = alloc.height - top - bottom;
+    if (plot_w < 40 || plot_h < 30) return FALSE;
+    const auto &bins = self->stats_luck_bins_;
+    int total = 0, maxc = 0;
+    for (const auto &b : bins) {
+        total += b.games;
+        maxc = std::max(maxc, b.games);
+    }
+    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 10.0);
+    cairo_set_source_rgb(cr, 0.30, 0.30, 0.30);
+    cairo_move_to(cr, 4.0, 15.0);
+    cairo_show_text(cr, "Удача за игру (ожид. − факт.)");
+    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 9.0);
+    cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+    char cap[96];
+    std::snprintf(cap, sizeof(cap), "ср. %+.2f · учтено игр: %d",
+                  self->stats_luck_avg_, total);
+    cairo_move_to(cr, 4.0, 28.0);
+    cairo_show_text(cr, cap);
+    if (bins.empty() || total <= 0) {
+        cairo_set_font_size(cr, 11.0);
+        cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+        cairo_move_to(cr, left + 12.0, top + plot_h / 2.0);
+        cairo_show_text(cr, "Нет оценок всех игроков");
+        return FALSE;
+    }
+    int top_count = std::max(4, ((maxc + 3) / 4) * 4);
+    for (int i = 0; i <= 4; i++) {
+        double y = top + plot_h * (1.0 - i / 4.0);
+        cairo_set_source_rgb(cr, i == 0 ? 0.45 : 0.82, i == 0 ? 0.45 : 0.82,
+                             i == 0 ? 0.45 : 0.82);
+        cairo_move_to(cr, left, y);
+        cairo_line_to(cr, alloc.width - right, y);
+        cairo_stroke(cr);
+        char lbl[16];
+        std::snprintf(lbl, sizeof(lbl), "%d", top_count * i / 4);
+        cairo_text_extents_t ext;
+        cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+        cairo_set_font_size(cr, 8.5);
+        cairo_text_extents(cr, lbl, &ext);
+        cairo_move_to(cr, left - 5.0 - ext.width, y + 3.0);
+        cairo_show_text(cr, lbl);
+    }
+    static const double colors[5][3] = {
+        {0.78, 0.27, 0.22}, {0.84, 0.49, 0.17}, {0.55, 0.53, 0.48},
+        {0.22, 0.58, 0.36}, {0.13, 0.45, 0.25}};
+    int n = (int)bins.size();
+    double w = plot_w / (double)n;
+    double pad = std::min(3.0, w * 0.14);
+    for (int i = 0; i < n; i++) {
+        const auto &bin = bins[i];
+        double frac = std::clamp((double)bin.games / (double)top_count, 0.0,
+                                 1.0);
+        double bh = plot_h * frac;
+        double x = left + i * w + pad;
+        double bw = std::max(1.0, w - 2.0 * pad);
+        const double *c = colors[std::min(i, 4)];
+        cairo_set_source_rgb(cr, c[0], c[1], c[2]);
+        cairo_rectangle(cr, x, top + plot_h - bh, bw, bh);
+        cairo_fill(cr);
+        char val[24];
+        std::snprintf(val, sizeof(val), "%d", bin.games);
+        cairo_text_extents_t ext;
+        cairo_set_source_rgb(cr, 0.20, 0.20, 0.20);
+        cairo_set_font_size(cr, 8.5);
+        cairo_text_extents(cr, val, &ext);
+        double cx = left + i * w + w / 2.0;
+        double ty = std::max(top + 8.0, top + plot_h - bh - 3.0);
+        cairo_move_to(cr, cx - ext.width / 2.0, ty);
+        cairo_show_text(cr, val);
+        cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
+        cairo_set_font_size(cr, 7.8);
+        cairo_text_extents(cr, bin.label.c_str(), &ext);
+        cairo_save(cr);
+        cairo_rectangle(cr, left + i * w, alloc.height - bottom + 2.0, w, 18.0);
+        cairo_clip(cr);
+        cairo_move_to(cr, cx - ext.width / 2.0, alloc.height - 20.0);
+        cairo_show_text(cr, bin.label.c_str());
+        cairo_restore(cr);
+        char pct[24];
+        std::snprintf(pct, sizeof(pct), "%.0f%%", bin.percent);
+        cairo_set_source_rgb(cr, 0.48, 0.48, 0.48);
+        cairo_set_font_size(cr, 7.8);
+        cairo_text_extents(cr, pct, &ext);
+        cairo_move_to(cr, cx - ext.width / 2.0, alloc.height - 7.0);
+        cairo_show_text(cr, pct);
     }
     return FALSE;
 }

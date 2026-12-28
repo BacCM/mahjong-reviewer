@@ -1173,6 +1173,10 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
 fn log_rule(path: &Path) -> String {
     read_json(path)
         .ok()
@@ -2640,21 +2644,136 @@ fn local_hour_and_daypart(
     }
 }
 
-fn predicted_place(ratings: &[f64], idx: usize) -> f64 {
-    let r = ratings[idx];
-    let mut better = 0usize;
-    let mut equal = 0usize;
-    for (j, &x) in ratings.iter().enumerate() {
-        if j == idx {
-            continue;
+const LUCK_DEFAULT_SCALE: f64 = 15.0;
+
+fn place_distribution(ratings: &[f64], scale: f64) -> Vec<Vec<f64>> {
+    let n = ratings.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mean = ratings.iter().sum::<f64>() / n as f64;
+    let s = scale.max(0.1);
+    let weights: Vec<f64> = ratings
+        .iter()
+        .map(|r| ((r - mean) / s).exp())
+        .collect();
+    let mut probs = vec![vec![0.0f64; n]; n];
+    fn rec(
+        weights: &[f64],
+        pos: usize,
+        remaining: f64,
+        prob: f64,
+        used: &mut Vec<bool>,
+        probs: &mut Vec<Vec<f64>>,
+    ) {
+        let n = weights.len();
+        if pos >= n || remaining <= 0.0 {
+            return;
         }
-        if x > r {
-            better += 1;
-        } else if x == r {
-            equal += 1;
+        for p in 0..n {
+            if used[p] {
+                continue;
+            }
+            let np = prob * weights[p] / remaining;
+            probs[p][pos] += np;
+            if pos + 1 < n {
+                used[p] = true;
+                rec(weights, pos + 1, remaining - weights[p], np, used, probs);
+                used[p] = false;
+            }
         }
     }
-    better as f64 + 1.0 + equal as f64 * 0.5
+    let total: f64 = weights.iter().sum();
+    let mut used = vec![false; n];
+    rec(&weights, 0, total, 1.0, &mut used, &mut probs);
+    probs
+}
+
+fn fit_rating_scale(game_infos: &[Value]) -> (f64, usize, usize) {
+    let mut pairs: Vec<f64> = Vec::new();
+    let mut games_with_pairs = 0usize;
+    for info in game_infos {
+        if !info["seats_complete"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(seats) = info["seats"].as_array() else { continue };
+        let before = pairs.len();
+        for i in 0..seats.len() {
+            for j in (i + 1)..seats.len() {
+                let (Some(ri), Some(rj)) = (
+                    seats[i]["rating"].as_f64(),
+                    seats[j]["rating"].as_f64(),
+                ) else {
+                    continue;
+                };
+                let (Some(pi), Some(pj)) = (
+                    seats[i]["place"].as_u64(),
+                    seats[j]["place"].as_u64(),
+                ) else {
+                    continue;
+                };
+                if pi == pj {
+                    continue;
+                }
+                let d = ri - rj;
+                if d.abs() < 1e-9 {
+                    continue;
+                }
+                // z > 0 means the higher-rated player actually finished ahead.
+                let z = if pi < pj { d } else { -d };
+                pairs.push(z);
+            }
+        }
+        if pairs.len() > before {
+            games_with_pairs += 1;
+        }
+    }
+    if pairs.len() < 12 {
+        return (LUCK_DEFAULT_SCALE, pairs.len(), games_with_pairs);
+    }
+    let loglik = |s: f64| -> f64 {
+        pairs
+            .iter()
+            .map(|&z| {
+                // -ln(1 + exp(-z/s)), computed stably.
+                let x = -z / s;
+                if x > 0.0 {
+                    -x - (1.0 + (-x).exp()).ln()
+                } else {
+                    -(1.0 + x.exp()).ln()
+                }
+            })
+            .sum()
+    };
+    let mut best_s = LUCK_DEFAULT_SCALE;
+    let mut best_ll = f64::NEG_INFINITY;
+    let steps = 400usize;
+    let lo = 2.0f64;
+    let hi = 80.0f64;
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let s = lo * (hi / lo).powf(t);
+        let ll = loglik(s);
+        if ll > best_ll {
+            best_ll = ll;
+            best_s = s;
+        }
+    }
+    (best_s, pairs.len(), games_with_pairs)
+}
+
+fn luck_bin_key(luck: f64) -> usize {
+    if luck < -1.5 {
+        0
+    } else if luck < -0.5 {
+        1
+    } else if luck < 0.5 {
+        2
+    } else if luck < 1.5 {
+        3
+    } else {
+        4
+    }
 }
 
 fn seat_error_count(seat: &Value, t: ErrorThresholds) -> i64 {
@@ -2908,8 +3027,6 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         if seats_complete {
             seats_covered_games += 1;
         }
-        let mut expected_place: Option<f64> = None;
-        let mut luck: Option<f64> = None;
         let mut table_avg: Option<f64> = None;
         let mut opp_avg: Option<f64> = None;
         let mut vs_field: Option<f64> = None;
@@ -2924,9 +3041,6 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                         .unwrap_or(0.0)
                 })
                 .collect();
-            let exp = predicted_place(&ratings, own_pid);
-            expected_place = Some(exp);
-            luck = own_place.map(|p| exp - p as f64);
             table_avg = Some(mean_f64(&ratings));
             let opp_sum: f64 = ratings.iter().sum::<f64>() - ratings[own_pid];
             if seats_n > 1 {
@@ -2958,11 +3072,8 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if let (Some(h), Some(_)) = (hour_local, daypart) {
+        if hour_local.is_some() && daypart.is_some() {
             time_known_games += 1;
-            let di = daypart_index(h);
-            dayparts[di].add(g, errs, own_place, luck, expected_place, opp_avg, vs_field);
-            hours[h as usize].add(g, errs, own_place, luck, expected_place, opp_avg, vs_field);
         }
         let decisions = s["total"].as_f64().unwrap_or(0.0);
         game_infos[gidx] = json!({
@@ -2972,8 +3083,8 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             "error_pct": if decisions > 0.0 { round3(errs as f64 * 100.0 / decisions) } else { 0.0 },
             "errors": errs,
             "ev_loss_avg": s["ev_loss_avg"].as_f64().unwrap_or(0.0),
-            "expected_place": expected_place.map(round3),
-            "luck": luck.map(round3),
+            "expected_place": Value::Null,
+            "luck": Value::Null,
             "table_rating_avg": table_avg.map(round3),
             "opp_rating_avg": opp_avg.map(round3),
             "vs_field": vs_field.map(round3),
@@ -3037,6 +3148,72 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
                 r.3 += loss;
             }
         }
+    }
+    let (luck_scale, luck_pairs, luck_fit_games) = fit_rating_scale(&game_infos);
+    for idx in 0..games.len() {
+        if !game_infos[idx]["seats_complete"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(seats) = game_infos[idx]["seats"].as_array() else { continue };
+        let ratings: Vec<f64> = seats
+            .iter()
+            .filter_map(|s| s["rating"].as_f64())
+            .collect();
+        if ratings.is_empty() || ratings.len() != seats.len() {
+            continue;
+        }
+        let own_seat = games[idx]["player"]["id"].as_u64().unwrap_or(0) as usize;
+        if own_seat >= ratings.len() {
+            continue;
+        }
+        let probs = place_distribution(&ratings, luck_scale);
+        let own_probs = &probs[own_seat];
+        let expected: f64 = own_probs
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (k + 1) as f64 * p)
+            .sum();
+        let own_place = game_infos[idx]["place"].as_u64().map(|v| v as usize);
+        let luck = own_place.map(|p| expected - p as f64);
+        let actual_prob = own_place.and_then(|p| {
+            if (1..=own_probs.len()).contains(&p) {
+                Some(own_probs[p - 1])
+            } else {
+                None
+            }
+        });
+        if let Some(obj) = game_infos[idx].as_object_mut() {
+            obj.insert("expected_place".into(), json!(round3(expected)));
+            obj.insert(
+                "luck".into(),
+                luck.map(round3).map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "place_probs".into(),
+                json!(own_probs.iter().map(|p| round4(*p)).collect::<Vec<_>>()),
+            );
+            obj.insert(
+                "actual_place_prob".into(),
+                actual_prob.map(round4).map(|v| json!(v)).unwrap_or(Value::Null),
+            );
+        }
+    }
+    for idx in 0..games.len() {
+        let info = &game_infos[idx];
+        let Some(h) = info["hour_local"].as_u64() else { continue };
+        if info["daypart"].as_str().is_none() {
+            continue;
+        }
+        let g = &games[idx];
+        let errs = info["errors"].as_i64().unwrap_or(0);
+        let place = info["place"].as_u64().map(|v| v as usize);
+        let luck = info["luck"].as_f64();
+        let expected = info["expected_place"].as_f64();
+        let opp = info["opp_rating_avg"].as_f64();
+        let vs = info["vs_field"].as_f64();
+        let di = daypart_index(h as u32);
+        dayparts[di].add(g, errs, place, luck, expected, opp, vs);
+        hours[h as usize].add(g, errs, place, luck, expected, opp, vs);
     }
     let mut chrono_idx: Vec<usize> = (0..games.len()).collect();
     chrono_idx.sort_by(|&a, &b| {
@@ -3131,6 +3308,39 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             vs_n += 1;
         }
     }
+    let mut luck_bin_counts = [0i64; 5];
+    for info in &game_infos {
+        if let Some(v) = info["luck"].as_f64() {
+            luck_bin_counts[luck_bin_key(v)] += 1;
+        }
+    }
+    let luck_bin_total: i64 = luck_bin_counts.iter().sum();
+    let luck_defs: [(&str, &str, Option<f64>, Option<f64>); 5] = [
+        ("very_unlucky", "≤ −1.5", None, Some(-1.5)),
+        ("unlucky", "−1.5…−0.5", Some(-1.5), Some(-0.5)),
+        ("expected", "−0.5…+0.5", Some(-0.5), Some(0.5)),
+        ("lucky", "+0.5…+1.5", Some(0.5), Some(1.5)),
+        ("very_lucky", "≥ +1.5", Some(1.5), None),
+    ];
+    let luck_histogram_json: Vec<Value> = luck_defs
+        .iter()
+        .enumerate()
+        .map(|(i, (key, label, from, to))| {
+            let games = luck_bin_counts[i];
+            json!({
+                "key": key,
+                "label": label,
+                "from": from.map(round3),
+                "to": to.map(round3),
+                "games": games,
+                "percent": round1(if luck_bin_total > 0 {
+                    games as f64 * 100.0 / luck_bin_total as f64
+                } else {
+                    0.0
+                }),
+            })
+        })
+        .collect();
     let recent10_rating = if own_hist.is_empty() {
         0.0
     } else {
@@ -3170,6 +3380,12 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
         "actual_place_avg": round3(if luck_n > 0 { actual_sum / luck_n as f64 } else { 0.0 }),
         "opp_rating_avg": round3(if opp_n > 0 { opp_sum / opp_n as f64 } else { 0.0 }),
         "vs_field_avg": round3(if vs_n > 0 { vs_sum / vs_n as f64 } else { 0.0 }),
+        "luck_model": {
+            "scale": round3(luck_scale),
+            "pairs": luck_pairs,
+            "games": luck_fit_games,
+            "method": "plackett_luce_pairwise",
+        },
         "rating_series": rating_series,
     });
     let by_daypart_json: Vec<Value> = ["morning", "day", "evening", "night"]
@@ -3283,7 +3499,8 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
             "by_kyoku": by_kyoku_json, "by_junme": by_junme_json,
             "by_moves": by_moves_json, "by_seat": by_seats_json,
             "by_rule": by_rules_json, "by_daypart": by_daypart_json,
-            "by_hour": by_hour_json, "insights": insights
+            "by_hour": by_hour_json, "insights": insights,
+            "luck_histogram": luck_histogram_json
         })).unwrap_or_default());
     } else {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());

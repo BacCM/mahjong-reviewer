@@ -36,6 +36,12 @@ struct StatsChartBar {
     bool has = false;
 };
 
+struct StatsLuckBin {
+    std::string label;
+    int games = 0;
+    double percent = 0.0;
+};
+
 enum StatsMetric {
     STATS_METRIC_MATCH = 0,
     STATS_METRIC_RATING = 1,
@@ -229,6 +235,7 @@ private:
     static void on_stats_time_metric(GtkComboBox *, gpointer);
     static void on_stats_time_mode(GtkToggleButton *, gpointer);
     static gboolean on_stats_time_draw(GtkWidget *, cairo_t *, gpointer);
+    static gboolean on_stats_luck_draw(GtkWidget *, cairo_t *, gpointer);
     static void on_stats_backfill(GtkButton *, gpointer);
     static void on_stats_row_activated(GtkTreeView *, GtkTreePath *,
                                        GtkTreeViewColumn *, gpointer);
@@ -308,6 +315,11 @@ private:
     GtkListStore *stats_store_ = nullptr;
     GtkWidget *stats_chart_ = nullptr;
     GtkWidget *stats_time_chart_ = nullptr;
+    GtkWidget *stats_luck_chart_ = nullptr;
+    std::vector<StatsLuckBin> stats_luck_bins_;
+    double stats_luck_avg_ = 0.0;
+    double stats_luck_scale_ = 0.0;
+    int stats_luck_games_ = 0;
     GtkWidget *stats_time_metric_combo_ = nullptr;
     GtkWidget *stats_time_mode4_ = nullptr;
     GtkWidget *stats_time_mode24_ = nullptr;
