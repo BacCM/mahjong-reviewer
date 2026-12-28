@@ -4189,6 +4189,49 @@ void App::handle_html_file(const std::string &path, BackTarget origin) {
         return;
     }
     int player = info.value("player_id", -1);
+    std::string batch_cli = default_mr_batch();
+    if (exists(batch_cli)) {
+        std::string mout, merr;
+        if (run_capture({batch_cli, "match-log", "--json", "--log", converted},
+                        mout, merr)) {
+            try {
+                auto mj = nlohmann::json::parse(mout);
+                if (mj.value("matched", false)) {
+                    std::string mlog = mj.value("log", "");
+                    std::string report = mj.value("report", "");
+                    std::string date = mj.value("played_at", "");
+                    std::string uuid = mj.value("uuid", "");
+                    std::string pname;
+                    if (mj.contains("player") && mj["player"].is_object())
+                        pname = mj["player"].value("name", "");
+                    std::ostringstream msg;
+                    msg << "Игра уже есть в библиотеке.";
+                    if (!date.empty()) msg << "\nДата: " << date;
+                    if (!pname.empty()) msg << "\nИгрок: " << pname;
+                    if (!uuid.empty()) msg << "\nUUID: " << uuid;
+                    msg << "\n\nОткрываю существующую запись.";
+                    g_remove(converted.c_str());
+                    if (!report.empty() && exists(report)) {
+                        show_warning(msg.str());
+                        open_report_file(report, origin);
+                        return;
+                    }
+                    if (!mlog.empty() && exists(mlog)) {
+                        int mp = player;
+                        if (mj.contains("player_id") &&
+                            mj["player_id"].is_number_integer())
+                            mp = mj["player_id"].get<int>();
+                        show_warning(msg.str());
+                        open_log_file(mlog, mp,
+                                      "HTML: уже есть в библиотеке", path,
+                                      origin);
+                        return;
+                    }
+                }
+            } catch (const std::exception &) {
+            }
+        }
+    }
     open_log_file(converted, player, "HTML → tenhou.net/6", path, origin);
 }
 

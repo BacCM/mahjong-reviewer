@@ -1198,6 +1198,194 @@ fn log_date(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn canonical_log_fingerprint(log: &Value) -> Option<String> {
+    let arr = log.get("log")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"mr-log-content-v1\n");
+    h.update(serde_json::to_vec(arr).ok()?);
+    Some(format!("{:x}", h.finalize()))
+}
+
+fn uuid_from_log_path(path: &Path, log: &Value) -> String {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(rest) = name.strip_prefix("majsoul-") {
+            if let Some(u) = rest.strip_suffix(".tenhou.json") {
+                return u.to_string();
+            }
+        }
+    }
+    log.get("ref")
+        .and_then(|v| v.as_str())
+        .map(|s| s.split('_').next().unwrap_or(s).to_lowercase())
+        .unwrap_or_default()
+}
+
+fn log_played_at(log: &Value) -> String {
+    log.get("title")
+        .and_then(|t| t.as_array())
+        .and_then(|a| a.get(1))
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Finds an existing library log with the same game content (ignoring names,
+/// ratings, dates and other metadata). Returns match metadata as JSON.
+fn find_log_match(
+    lib: &Path,
+    candidate_path: &Path,
+    candidate_fp: &str,
+) -> Result<Option<Value>, String> {
+    let logs_dir = lib.join("logs");
+    let games_dir = lib.join("games");
+    let cand_canon = fs::canonicalize(candidate_path)
+        .unwrap_or_else(|_| candidate_path.to_path_buf());
+    let mut entries: Vec<(PathBuf, Option<Value>)> = Vec::new();
+    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+    let mut push_entry = |path: PathBuf,
+                          game: Option<Value>,
+                          entries: &mut Vec<(PathBuf, Option<Value>)>,
+                          seen: &mut HashMap<PathBuf, usize>| {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if canon == cand_canon || !path.is_file() {
+            return;
+        }
+        if let Some(&idx) = seen.get(&canon) {
+            if entries[idx].1.is_none() && game.is_some() {
+                entries[idx].1 = game;
+            }
+            return;
+        }
+        seen.insert(canon, entries.len());
+        entries.push((path, game));
+    };
+    if let Ok(rd) = fs::read_dir(&games_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(game) = read_json(&path) else { continue };
+            let log_path = resolve_game_log_path(&game, &logs_dir);
+            push_entry(log_path, Some(game), &mut entries, &mut seen);
+        }
+    }
+    if let Ok(rd) = fs::read_dir(&logs_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            push_entry(path, None, &mut entries, &mut seen);
+        }
+    }
+    let mut best: Option<(i32, Value)> = None;
+    for (path, game) in entries {
+        let Ok(log) = read_json(&path) else { continue };
+        if canonical_log_fingerprint(&log).as_deref() != Some(candidate_fp) {
+            continue;
+        }
+        let report = game
+            .as_ref()
+            .and_then(|g| g["source"]["report"].as_str())
+            .map(|s| s.to_string())
+            .filter(|p| Path::new(p).is_file())
+            .unwrap_or_default();
+        let analyzed = !report.is_empty() && game.is_some();
+        let kind = game
+            .as_ref()
+            .and_then(|g| g["source"]["kind"].as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("html-"))
+                    .unwrap_or(false)
+                {
+                    "html".into()
+                } else {
+                    "tenhou".into()
+                }
+            });
+        let uuid = uuid_from_log_path(&path, &log);
+        let played_at = game
+            .as_ref()
+            .and_then(|g| g["played_at"].as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| log_played_at(&log));
+        let value = json!({
+            "matched": true,
+            "fingerprint": candidate_fp,
+            "log": path.to_string_lossy(),
+            "kind": kind,
+            "uuid": uuid,
+            "played_at": played_at,
+            "player": game.as_ref().map(|g| g["player"].clone()).unwrap_or(Value::Null),
+            "player_id": game.as_ref().and_then(|g| g["player"]["id"].as_u64()),
+            "rule": game
+                .as_ref()
+                .and_then(|g| g["rule"].as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    log.get("rule")
+                        .and_then(|r| r.get("disp"))
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                }),
+            "cache_key": game.as_ref().map(|g| g["cache_key"].clone()).unwrap_or(Value::Null),
+            "report": report,
+            "analyzed": analyzed,
+        });
+        let score = (if analyzed { 4 } else { 0 })
+            + (if game.is_some() { 2 } else { 0 })
+            + (if kind != "html" { 1 } else { 0 });
+        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, value));
+        }
+    }
+    Ok(best.map(|(_, v)| v))
+}
+
+fn cmd_match_log(args: &[String]) -> Result<(), String> {
+    let mut log_path: Option<PathBuf> = None;
+    let mut lib_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--log" if i + 1 < args.len() => {
+                log_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--library" if i + 1 < args.len() => {
+                lib_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => i += 1,
+            _ => i += 1,
+        }
+    }
+    let log_path = log_path.ok_or("--log is required")?;
+    let lib = library_dir(lib_arg.as_deref());
+    let log = read_json(&log_path)?;
+    let fp = canonical_log_fingerprint(&log)
+        .ok_or("в логе нет раздач для отпечатка")?;
+    let found = find_log_match(&lib, &log_path, &fp)?;
+    match found {
+        Some(v) => println!("{}", serde_json::to_string(&v).unwrap_or_default()),
+        None => println!(
+            "{}",
+            serde_json::to_string(&json!({"matched": false, "fingerprint": fp}))
+                .unwrap_or_default()
+        ),
+    }
+    Ok(())
+}
+
 fn save_game(lib: &Path, key: &str, game: &mut Value, report: &Path) -> Result<(), String> {
     game["cache_key"] = json!(key);
     game["source"]["report"] = json!(report.to_string_lossy());
@@ -1970,7 +2158,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     for path in inputs {
         emit(json_mode, json!({"event":"start","file":path.to_string_lossy()}));
-        let source = match prepare_source(&path, import.as_deref(), &lib) {
+        let mut source = match prepare_source(&path, import.as_deref(), &lib) {
             Ok(s) => s,
             Err(e) => {
                 bump(&counters, false, false, true);
@@ -1978,7 +2166,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
-        let log = match log_value(&source.log_path) {
+        let mut log = match log_value(&source.log_path) {
             Ok(v) => v,
             Err(e) => {
                 bump(&counters, false, false, true);
@@ -1986,6 +2174,35 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
+        if source.source_kind == "html" {
+            if let Some(fp) = canonical_log_fingerprint(&log) {
+                if let Ok(Some(m)) = find_log_match(&lib, &source.log_path, &fp) {
+                    if let Some(mp) = m.get("log").and_then(|v| v.as_str()) {
+                        let mp = PathBuf::from(mp);
+                        if let Ok(mlog) = read_json(&mp) {
+                            let info = format!(
+                                "HTML совпадает с существующей игрой: {} {}",
+                                m.get("played_at").and_then(|v| v.as_str()).unwrap_or(""),
+                                m.get("uuid").and_then(|v| v.as_str()).unwrap_or("")
+                            );
+                            emit(json_mode, json!({"event":"log","message": info}));
+                            source.log_path = mp;
+                            source.names = names_of(&mlog);
+                            source.source_kind = m
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tenhou")
+                                .to_string();
+                            source.display_path = source.log_path.clone();
+                            if let Some(pid) = m.get("player_id").and_then(|v| v.as_u64()) {
+                                source.player_hint = Some(pid as u8);
+                            }
+                            log = mlog;
+                        }
+                    }
+                }
+            }
+        }
         let mut p = player;
         if p.is_none() && !nick.is_empty() {
             p = match_player(&source.names, &nick);
@@ -3435,6 +3652,7 @@ fn usage() {
     eprintln!("  mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]");
     eprintln!("  mr-batch check --log LOG --player N [--kyoku LIST]");
     eprintln!("  mr-batch seats [--missing] [--jobs N] [--json]");
+    eprintln!("  mr-batch match-log --log LOG [--library DIR] [--json]");
     eprintln!("  mr-batch list [--json]");
     eprintln!("  mr-batch library [--json]");
     eprintln!("  mr-batch stats [--name NICK] [--json]");
@@ -3452,6 +3670,7 @@ fn main() {
         "adopt" => cmd_adopt(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "seats" => cmd_seats(&args[1..]),
+        "match-log" => cmd_match_log(&args[1..]),
         "library" => cmd_library(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "stats" => cmd_stats(&args[1..]),

@@ -194,6 +194,7 @@ mr-batch add [--name НИК] [--player N] [--kyoku E2] [--jobs N] [--all-players
 mr-batch adopt --log LOG --report REPORT --player N [--kyoku LIST]
 mr-batch check --log LOG --player N [--kyoku LIST]
 mr-batch seats [--missing] [--jobs N] [--json]
+mr-batch match-log --log LOG [--library DIR] [--json]
 mr-batch list [--json]
 mr-batch library [--json]
 mr-batch stats [--name НИК] [--json]
