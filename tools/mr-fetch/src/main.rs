@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static JSON_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -418,9 +418,70 @@ fn file_age_minutes(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs() / 60)
 }
 
+fn amae_cache_path() -> PathBuf {
+    home_root().join("downloads").join("amae-games.txt")
+}
+
+fn read_amae_cache(limit: usize, player_id: &str) -> Vec<String> {
+    let path = amae_cache_path();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("# player=") {
+            if !player_id.is_empty() && rest.trim() != player_id.trim() {
+                return Vec::new();
+            }
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(u) = extract_uuid(line) {
+            if !out.contains(&u) {
+                out.push(u);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn write_amae_cache(player_id: &str, uuids: &[String]) -> Result<(), String> {
+    let path = amae_cache_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut text = format!(
+        "# amae-koromo UUID cache\n# player={}\n# updated={}\n",
+        player_id, now
+    );
+    for u in uuids {
+        text.push_str(u);
+        text.push('\n');
+    }
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
 fn extract_uuid(input: &str) -> Option<String> {
     let s = input.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.starts_with('#') {
         return None;
     }
     if let Some(pos) = s.find("paipu=") {
@@ -432,11 +493,19 @@ fn extract_uuid(input: &str) -> Option<String> {
         let uuid = val.split('_').next().unwrap_or(val);
         return if uuid.is_empty() { None } else { Some(uuid.to_lowercase()) };
     }
-    // Raw UUID (e.g. 261220-d28d2f02-...).
-    if s.len() >= 20 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && s.contains('-') {
-        return Some(s.to_lowercase());
+    // Raw UUID, optionally with the "_a<account>" suffix from shared links.
+    let raw = s.split('_').next().unwrap_or(s);
+    if raw.len() >= 20
+        && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && raw.contains('-')
+    {
+        return Some(raw.to_lowercase());
     }
     None
+}
+
+fn is_permanent_record_error(e: &str) -> bool {
+    e.contains("fetchGameRecord error 540") || e.contains("fetchGameRecord error 541")
 }
 
 fn collect_inputs(args: &[String]) -> Result<Vec<String>, String> {
@@ -506,6 +575,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut proxy_arg: Option<String> = None;
     let mut amae_player: Option<String> = None;
     let mut amae_token_arg: Option<String> = None;
+    let mut refresh_amae = false;
     let mut count: usize = 20;
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0;
@@ -565,6 +635,10 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 }
                 i += 2;
             }
+            "--refresh-amae" => {
+                refresh_amae = true;
+                i += 1;
+            }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             _ => {
                 inputs.push(args[i].clone());
@@ -596,36 +670,101 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         let amae_token = read_amae_token(amae_token_arg.as_deref());
         let requested = count.max(1);
         let explicit = !uuids.is_empty();
+        let cached = read_amae_cache(requested, pid.trim());
+        let cache_path = amae_cache_path();
+        let use_cache = !refresh_amae && cached.len() >= requested;
         let mut api_error: Option<String> = None;
-        match amae_player_uuids(pid.trim(), &amae_token, requested) {
-            Ok(from_amae) => {
-                if json_mode {
-                    emit_json(json!({"event":"amae","player": pid, "games": from_amae.len()}));
-                } else {
-                    eprintln!("amae-koromo: найдено игр — {}", from_amae.len());
-                }
-                for u in from_amae {
-                    let u = u.to_lowercase();
-                    if !uuids.iter().any(|x| x == &u) {
-                        uuids.push(u);
-                    }
+        if use_cache {
+            let age = file_age_minutes(&cache_path).unwrap_or(0);
+            let shown = if age >= 120 {
+                format!("{} мин назад", age)
+            } else if age >= 1 {
+                format!("{} мин назад", age)
+            } else {
+                "только что".to_string()
+            };
+            let msg = format!(
+                "Сохранённый список amae: {} игр (обновлён {}); amae не опрашивался",
+                cached.len(),
+                shown
+            );
+            if json_mode {
+                emit_json(json!({
+                    "event":"amae","player": pid, "games": cached.len(), "cached": true
+                }));
+                emit_json(json!({"event":"log","stage":"amae","message": msg}));
+            } else {
+                eprintln!("{msg}");
+            }
+            for u in cached {
+                if !uuids.iter().any(|x| x == &u) {
+                    uuids.push(u);
                 }
             }
-            Err((partial, e)) => {
-                if !partial.is_empty() {
-                    let got = partial.len();
-                    for u in partial {
+        } else {
+            match amae_player_uuids(pid.trim(), &amae_token, requested) {
+                Ok(from_amae) => {
+                    let mut merged: Vec<String> = from_amae
+                        .iter()
+                        .map(|u| u.to_lowercase())
+                        .collect();
+                    for u in &cached {
+                        if !merged.iter().any(|x| x == u) {
+                            merged.push(u.clone());
+                        }
+                    }
+                    if !merged.is_empty() {
+                        if let Err(e) = write_amae_cache(pid.trim(), &merged) {
+                            emit_warning(&format!("Не удалось сохранить список amae: {e}"));
+                        }
+                    }
+                    if json_mode {
+                        emit_json(json!({"event":"amae","player": pid, "games": from_amae.len()}));
+                    } else {
+                        eprintln!("amae-koromo: найдено игр — {}", from_amae.len());
+                    }
+                    for u in from_amae {
                         let u = u.to_lowercase();
                         if !uuids.iter().any(|x| x == &u) {
                             uuids.push(u);
                         }
                     }
-                    emit_warning(&format!(
-                        "amae-koromo вернул только {} игр из {}: {}",
-                        got, requested, e
-                    ));
                 }
-                api_error = Some(e);
+                Err((partial, e)) => {
+                    if !partial.is_empty() {
+                        let got = partial.len();
+                        for u in partial {
+                            let u = u.to_lowercase();
+                            if !uuids.iter().any(|x| x == &u) {
+                                uuids.push(u);
+                            }
+                        }
+                        emit_warning(&format!(
+                            "amae-koromo вернул только {} игр из {}: {}",
+                            got, requested, e
+                        ));
+                    }
+                    if !cached.is_empty() {
+                        let before = uuids.len();
+                        for u in cached {
+                            if !uuids.iter().any(|x| x == &u) {
+                                uuids.push(u);
+                            }
+                        }
+                        if uuids.len() > before {
+                            emit_warning(&format!(
+                                "amae-koromo недоступен ({}); используется сохранённый список ({} игр)",
+                                if e.contains("429") || e.contains("CAP-токен") {
+                                    "требует CAP-токен (HTTP 429)"
+                                } else {
+                                    "недоступен"
+                                },
+                                uuids.len() - before
+                            ));
+                        }
+                    }
+                    api_error = Some(e);
+                }
             }
         }
 
@@ -660,7 +799,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                     emit_warning(&w);
                 }
             }
-        } else if !explicit && uuids.len() < requested {
+        } else if !explicit && !use_cache && uuids.len() < requested {
             let remaining = requested.saturating_sub(uuids.len());
             let (_parts, stale_warning) =
                 supplement_from_downloads(&mut uuids, remaining);
@@ -694,6 +833,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     }
     let mut gw: Option<ws::Gateway> = None;
     let mut failures = 0usize;
+    let mut unavailable = 0usize;
     let mut saved = 0usize;
     let mut skipped = 0usize;
     let mut network_count = 0usize;
@@ -740,6 +880,21 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         let (head, body) = match gw.as_mut().unwrap().fetch_game_record(uuid) {
             Ok(v) => v,
             Err(first_err) => {
+                if is_permanent_record_error(&first_err) {
+                    unavailable += 1;
+                    if json_mode {
+                        emit_json(json!({
+                            "event":"unavailable","uuid": uuid, "error": first_err
+                        }));
+                        emit_json(json!({
+                            "event":"log","stage":"unavailable",
+                            "message": format!("Недоступно на сервере: {uuid} ({first_err})")
+                        }));
+                    } else {
+                        eprintln!("{uuid}: недоступно на сервере ({first_err})");
+                    }
+                    continue;
+                }
                 log_stage("retry", &format!("Повтор загрузки {uuid} через 1.2 с…"));
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 gw = None;
@@ -750,6 +905,21 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 match gw.as_mut().unwrap().fetch_game_record(uuid) {
                     Ok(v) => v,
                     Err(second_err) => {
+                        if is_permanent_record_error(&second_err) {
+                            unavailable += 1;
+                            if json_mode {
+                                emit_json(json!({
+                                    "event":"unavailable","uuid": uuid, "error": second_err
+                                }));
+                                emit_json(json!({
+                                    "event":"log","stage":"unavailable",
+                                    "message": format!("Недоступно на сервере: {uuid} ({second_err})")
+                                }));
+                            } else {
+                                eprintln!("{uuid}: недоступно на сервере ({second_err})");
+                            }
+                            continue;
+                        }
                         failures += 1;
                         let e = format!("{second_err} (повтор: {first_err})");
                         if json_mode {
@@ -810,7 +980,8 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     if json_mode {
         emit_json(json!({
             "event":"summary","total": uuids.len(),
-            "saved": saved, "skipped": skipped, "errors": failures
+            "saved": saved, "skipped": skipped, "errors": failures,
+            "unavailable": unavailable
         }));
     }
     if failures > 0 {
@@ -822,7 +993,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
 fn usage() {
     eprintln!("usage:");
     eprintln!("  mr-fetch majsoul [--token FILE] [--uid UID] [--out FILE] [--library DIR] [--proxy URL] [--force] URL|UUID|FILE...");
-    eprintln!("  mr-fetch majsoul --amae-player ID [--count N] [--amae-token TOKEN] [--library DIR]");
+    eprintln!("  mr-fetch majsoul --amae-player ID [--count N] [--refresh-amae] [--amae-token TOKEN] [--library DIR]");
     eprintln!("  mr-fetch majsoul --list [--count N]");
 }
 

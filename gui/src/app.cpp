@@ -5103,10 +5103,10 @@ void App::open_majsoul_dialog() {
     gtk_container_add(GTK_CONTAINER(area), box);
     GtkWidget *label = gtk_label_new(
         "Вставьте ссылки на реплеи (…?paipu=UUID_…) или UUID — по одной на строку,\n"
-        "либо укажите ID игрока amae-koromo и глубину. По умолчанию ID 120152999 и\n"
-        "глубина 20; если очистить ID и оставить текст пустым, берётся\n"
-        "~/mahjong-reviewer/downloads/links.txt. Нужен токен запасного аккаунта в\n"
-        "~/mahjong-reviewer/majsoul-token.txt");
+        "либо укажите ID игрока amae-koromo и глубину. По умолчанию используется\n"
+        "сохранённый список UUID (downloads/amae-games.txt) без запроса к amae;\n"
+        "свежий список запрашивается только с флажком «Обновить список amae».\n"
+        "Нужен токен запасного аккаунта в ~/mahjong-reviewer/majsoul-token.txt");
     gtk_label_set_xalign(GTK_LABEL(label), 0.0);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
@@ -5135,6 +5135,14 @@ void App::open_majsoul_dialog() {
                               std::clamp(amae_depth_, 1, 500));
     gtk_widget_set_tooltip_text(depth_spin, "Сколько последних игр игрока скачать");
     gtk_grid_attach(GTK_GRID(amae_grid), depth_spin, 1, 1, 1, 1);
+    GtkWidget *refresh_amae = gtk_check_button_new_with_label(
+        "Обновить список amae (нужен токен)");
+    gtk_widget_set_tooltip_text(
+        refresh_amae,
+        "По умолчанию используется сохранённый список UUID из "
+        "downloads/amae-games.txt и amae не опрашивается. Отметьте, чтобы "
+        "запросить свежий список (например, чтобы увидеть новые игры).");
+    gtk_grid_attach(GTK_GRID(amae_grid), refresh_amae, 2, 1, 1, 1);
     GtkWidget *tok_lbl = gtk_label_new("Токен amae-koromo:");
     gtk_label_set_xalign(GTK_LABEL(tok_lbl), 0.0);
     gtk_grid_attach(GTK_GRID(amae_grid), tok_lbl, 0, 2, 1, 1);
@@ -5172,8 +5180,9 @@ void App::open_majsoul_dialog() {
     gtk_box_pack_start(GTK_BOX(tok_sources), tok_from_clip, FALSE, FALSE, 0);
     gtk_grid_attach(GTK_GRID(amae_grid), tok_sources, 1, 3, 2, 1);
     GtkWidget *tok_status = gtk_label_new(
-        "Токен нужен для amae-koromo; при 429 используется links.txt. "
-        "Можно получить автоматически, из файла или из буфера обмена.");
+        "По умолчанию берётся сохранённый список UUID (amae-token не нужен). "
+        "Токен нужен только для обновления списка amae; можно получить "
+        "автоматически, из файла или из буфера обмена.");
     gtk_label_set_xalign(GTK_LABEL(tok_status), 0.0);
     gtk_label_set_line_wrap(GTK_LABEL(tok_status), TRUE);
     gtk_style_context_add_class(gtk_widget_get_style_context(tok_status), "dim");
@@ -5249,6 +5258,8 @@ void App::open_majsoul_dialog() {
             gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(depth_spin));
         std::string amae_token =
             trimmed(gtk_entry_get_text(GTK_ENTRY(tok_entry)));
+        bool refresh_amae =
+            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(refresh_amae));
         if (links.empty() && amae_id.empty()) {
             std::string links_path = app_home() + "/downloads/links.txt";
             std::ifstream lf(links_path);
@@ -5286,7 +5297,7 @@ void App::open_majsoul_dialog() {
         token_dialog_status_ = nullptr;
         token_dialog_stop_ = nullptr;
         gtk_widget_destroy(dialog);
-        start_majsoul_fetch(links, amae_id, depth, amae_token);
+        start_majsoul_fetch(links, amae_id, depth, amae_token, refresh_amae);
         return;
     }
     stop_token_wait();
@@ -5307,7 +5318,7 @@ void App::append_majsoul_log(const std::string &line) {
 
 void App::start_majsoul_fetch(const std::vector<std::string> &links,
                               const std::string &amae_player, int depth,
-                              const std::string &amae_token) {
+                              const std::string &amae_token, bool refresh_amae) {
     if (majsoul_proc_ || batch_proc_) {
         show_error("Дождитесь завершения текущего разбора или скачивания.");
         return;
@@ -5327,7 +5338,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
             f << "START amae_player=" << amae_player
               << " count=" << limit << " links=" << links.size()
               << " token=" << (amae_token.empty() ? "file/env" : "dialog")
-              << "\n";
+              << " refresh=" << (refresh_amae ? 1 : 0) << "\n";
         }
     }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
@@ -5337,6 +5348,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
         args.push_back("--count");
         args.push_back(std::to_string(limit));
     }
+    if (refresh_amae) args.push_back("--refresh-amae");
     if (!amae_token.empty()) {
         args.push_back("--amae-token");
         args.push_back(amae_token);
@@ -5365,6 +5377,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     majsoul_added_ = 0;
     majsoul_skipped_ = 0;
     majsoul_failed_ = 0;
+    majsoul_unavailable_ = 0;
     majsoul_error_.clear();
     majsoul_warning_.clear();
     majsoul_proc_done_ = false;
@@ -5446,10 +5459,17 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         }
     } else if (event == "amae") {
         int games = ev.value("games", 0);
+        bool cached = ev.value("cached", false);
         if (games > 0) self->majsoul_total_ = (size_t)games;
-        std::string msg = games > 0
-                              ? "amae-koromo: найдено игр — " + std::to_string(games)
-                              : "amae-koromo: игры не найдены";
+        std::string msg;
+        if (cached)
+            msg = games > 0
+                      ? "Сохранённый список amae: " + std::to_string(games) + " игр"
+                      : "Сохранённый список amae пуст";
+        else
+            msg = games > 0
+                      ? "amae-koromo: найдено игр — " + std::to_string(games)
+                      : "amae-koromo: игры не найдены";
         self->batch_log_append(msg);
         set_status(msg);
     } else if (event == "downloading") {
@@ -5492,6 +5512,14 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
             set_status("Предупреждение: " + w);
             dbg("majsoul warning: " + w);
         }
+    } else if (event == "unavailable") {
+        std::string e = ev.value("error", "");
+        std::string uuid = ev.value("uuid", "");
+        if (!uuid.empty()) self->majsoul_unavailable_++;
+        self->batch_log_append("Недоступно на сервере: " +
+                               (uuid.empty() ? e : (uuid + " (" + e + ")")));
+        set_status("Недоступно игр: " +
+                   std::to_string(self->majsoul_unavailable_));
     } else if (event == "error") {
         std::string e = ev.value("error", "");
         std::string uuid = ev.value("uuid", "");
@@ -5506,11 +5534,15 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         int saved = ev.value("saved", 0);
         int skipped = ev.value("skipped", 0);
         int errors = ev.value("errors", 0);
+        int unavailable = ev.value("unavailable", 0);
         self->majsoul_failed_ = (size_t)errors;
+        self->majsoul_unavailable_ = (size_t)unavailable;
         std::string msg = "Итог: найдено " + std::to_string(self->majsoul_total_) +
                           " · уже было " + std::to_string(skipped) +
                           " · скачано " + std::to_string(saved) +
                           " · ошибок " + std::to_string(errors);
+        if (unavailable > 0)
+            msg += " · недоступно " + std::to_string(unavailable);
         self->batch_log_append(msg);
         set_status(msg);
     }
@@ -5569,7 +5601,8 @@ void App::maybe_finish_majsoul() {
     {
         std::ostringstream end;
         end << "END total=" << majsoul_total_ << " skipped=" << majsoul_skipped_
-            << " added=" << majsoul_added_ << " failed=" << majsoul_failed_;
+            << " added=" << majsoul_added_ << " failed=" << majsoul_failed_
+            << " unavailable=" << majsoul_unavailable_;
         append_majsoul_log(end.str());
     }
     std::ostringstream counts;
@@ -5577,6 +5610,8 @@ void App::maybe_finish_majsoul() {
            << " · уже было: " << majsoul_skipped_
            << " · скачано: " << majsoul_added_
            << " · ошибок: " << majsoul_failed_;
+    if (majsoul_unavailable_ > 0)
+        counts << " · недоступно: " << majsoul_unavailable_;
     if (majsoul_added_ == 0 && (majsoul_failed_ > 0 || !majsoul_error_.empty())) {
         std::string err = majsoul_error_.empty() ? "не удалось сохранить новые игры"
                                                   : majsoul_error_;
@@ -5606,6 +5641,21 @@ void App::maybe_finish_majsoul() {
                             std::to_string(majsoul_failed_) + "\nЖурнал: " + log_path;
         if (majsoul_warning_.empty()) majsoul_warning_ = extra;
         else majsoul_warning_ += "\n" + extra;
+    }
+    if (majsoul_unavailable_ > 0) {
+        std::string extra =
+            "Недоступно на сервере (старые записи, ошибка 540/541): " +
+            std::to_string(majsoul_unavailable_) + "\nЖурнал: " + log_path;
+        if (majsoul_warning_.empty()) majsoul_warning_ = extra;
+        else majsoul_warning_ += "\n" + extra;
+    }
+    if (majsoul_added_ == 0 && majsoul_failed_ == 0 &&
+        majsoul_unavailable_ > 0) {
+        std::string extra = "Новые игры не скачаны: все найденные игры либо уже "
+                            "были, либо недоступны на сервере.\n" +
+                            counts.str();
+        if (majsoul_warning_.empty()) majsoul_warning_ = extra;
+        else majsoul_warning_ = extra + "\n" + majsoul_warning_;
     }
     if (!majsoul_warning_.empty()) {
         g_timeout_add(
