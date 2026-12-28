@@ -672,7 +672,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         let explicit = !uuids.is_empty();
         let cached = read_amae_cache(requested, pid.trim());
         let cache_path = amae_cache_path();
-        let use_cache = !refresh_amae && cached.len() >= requested;
+        let use_cache = !refresh_amae && !cached.is_empty();
         let mut api_error: Option<String> = None;
         if use_cache {
             let age = file_age_minutes(&cache_path).unwrap_or(0);
@@ -731,10 +731,24 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                     }
                 }
                 Err((partial, e)) => {
-                    if !partial.is_empty() {
-                        let got = partial.len();
-                        for u in partial {
-                            let u = u.to_lowercase();
+                    let partial_lower: Vec<String> =
+                        partial.iter().map(|u| u.to_lowercase()).collect();
+                    let mut merged: Vec<String> = partial_lower.clone();
+                    for u in &cached {
+                        if !merged.iter().any(|x| x == u) {
+                            merged.push(u.clone());
+                        }
+                    }
+                    if !merged.is_empty() {
+                        if let Err(we) = write_amae_cache(pid.trim(), &merged) {
+                            emit_warning(&format!(
+                                "Не удалось сохранить список amae: {we}"
+                            ));
+                        }
+                    }
+                    if !partial_lower.is_empty() {
+                        let got = partial_lower.len();
+                        for u in partial_lower {
                             if !uuids.iter().any(|x| x == &u) {
                                 uuids.push(u);
                             }
@@ -813,7 +827,9 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 "Найдено {} игр из {} запрошенных: {}",
                 uuids.len(),
                 requested,
-                if api_error.is_some() {
+                if use_cache {
+                    "в сохранённом списке amae меньше игр; отметьте «Обновить список amae» или обновите список через userscript"
+                } else if api_error.is_some() {
                     "часть источников недоступна или в резервных списках меньше игр; обновите список amae-koromo через userscript и полистайте историю"
                 } else {
                     "история amae-koromo закончилась или вернула меньше записей; обновите список через userscript, если игр должно быть больше"
