@@ -508,6 +508,75 @@ fn is_permanent_record_error(e: &str) -> bool {
     e.contains("fetchGameRecord error 540") || e.contains("fetchGameRecord error 541")
 }
 
+fn unavailable_path() -> PathBuf {
+    home_root().join("downloads").join("unavailable.txt")
+}
+
+fn read_unavailable() -> Vec<(String, String, u64)> {
+    let Ok(text) = fs::read_to_string(unavailable_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        let Some(uuid) = parts.next() else { continue };
+        let code = parts.next().unwrap_or("540").to_string();
+        let ts = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if extract_uuid(uuid).is_some() {
+            out.push((uuid.to_lowercase(), code, ts));
+        }
+    }
+    out
+}
+
+fn write_unavailable(entries: &[(String, String, u64)]) -> Result<(), String> {
+    let path = unavailable_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut text = String::from(
+        "# UUID list unavailable on server (fetchGameRecord 540/541)\n# uuid\tcode\tunix\n",
+    );
+    for (uuid, code, ts) in entries {
+        text.push_str(&format!("{uuid}\t{code}\t{ts}\n"));
+    }
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn mark_unavailable(uuid: &str, err: &str) {
+    let code = if err.contains("541") { "541" } else { "540" };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut entries = read_unavailable();
+    entries.retain(|(u, _, _)| u != uuid);
+    entries.push((uuid.to_string(), code.to_string(), now));
+    let _ = write_unavailable(&entries);
+}
+
+fn unmark_unavailable(uuid: &str) {
+    let mut entries = read_unavailable();
+    let before = entries.len();
+    entries.retain(|(u, _, _)| u != uuid);
+    if entries.len() != before {
+        let _ = write_unavailable(&entries);
+    }
+}
+
 fn collect_inputs(args: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for a in args {
@@ -576,6 +645,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut amae_player: Option<String> = None;
     let mut amae_token_arg: Option<String> = None;
     let mut refresh_amae = false;
+    let mut recheck_unavailable = false;
     let mut count: usize = 20;
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0;
@@ -639,6 +709,10 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 refresh_amae = true;
                 i += 1;
             }
+            "--recheck-unavailable" => {
+                recheck_unavailable = true;
+                i += 1;
+            }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             _ => {
                 inputs.push(args[i].clone());
@@ -666,6 +740,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let lib = library_arg.map(PathBuf::from).unwrap_or_else(default_library);
     let logs_dir = lib.join("logs");
     let mut uuids = collect_inputs(&inputs)?;
+    let explicit_len = uuids.len();
     if let Some(pid) = &amae_player {
         let amae_token = read_amae_token(amae_token_arg.as_deref());
         let requested = count.max(1);
@@ -850,9 +925,15 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
     let mut gw: Option<ws::Gateway> = None;
     let mut failures = 0usize;
     let mut unavailable = 0usize;
+    let mut unavailable_skipped = 0usize;
     let mut saved = 0usize;
     let mut skipped = 0usize;
     let mut network_count = 0usize;
+    let unavailable_cache = if force || recheck_unavailable {
+        Vec::new()
+    } else {
+        read_unavailable()
+    };
     for (idx, uuid) in uuids.iter().enumerate() {
         let path = if uuids.len() == 1 {
             if let Some(o) = &out_arg {
@@ -877,6 +958,22 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                 log_stage("skip", &format!("Уже скачан: {uuid}"));
                 continue;
             }
+            if idx >= explicit_len {
+                if let Some((cached_uuid, code, _ts)) = unavailable_cache
+                    .iter()
+                    .find(|(u, _, _)| u == uuid)
+                {
+                unavailable_skipped += 1;
+                if json_mode {
+                    emit_json(json!({
+                        "event":"unavailable_cached","uuid": cached_uuid, "code": code
+                    }));
+                } else {
+                    println!("{uuid}: пропущен (ранее недоступен на сервере, {code})");
+                }
+                continue;
+                }
+            }
         }
         if network_count > 0 {
             log_stage("pause", "Пауза 0.9 с");
@@ -898,6 +995,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
             Err(first_err) => {
                 if is_permanent_record_error(&first_err) {
                     unavailable += 1;
+                    mark_unavailable(uuid, &first_err);
                     if json_mode {
                         emit_json(json!({
                             "event":"unavailable","uuid": uuid, "error": first_err
@@ -923,6 +1021,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
                     Err(second_err) => {
                         if is_permanent_record_error(&second_err) {
                             unavailable += 1;
+                            mark_unavailable(uuid, &second_err);
                             if json_mode {
                                 emit_json(json!({
                                     "event":"unavailable","uuid": uuid, "error": second_err
@@ -980,6 +1079,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         let rounds = converted["log"].as_array().map(|a| a.len()).unwrap_or(0);
         saved += 1;
         network_count += 1;
+        unmark_unavailable(uuid);
         log_stage(
             "save",
             &format!("Сохранено: {} ({} раздач)", path.display(), rounds),
@@ -997,7 +1097,8 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
         emit_json(json!({
             "event":"summary","total": uuids.len(),
             "saved": saved, "skipped": skipped, "errors": failures,
-            "unavailable": unavailable
+            "unavailable": unavailable,
+            "unavailable_skipped": unavailable_skipped
         }));
     }
     if failures > 0 {
@@ -1009,7 +1110,7 @@ fn run_majsoul(args: &[String]) -> Result<(), String> {
 fn usage() {
     eprintln!("usage:");
     eprintln!("  mr-fetch majsoul [--token FILE] [--uid UID] [--out FILE] [--library DIR] [--proxy URL] [--force] URL|UUID|FILE...");
-    eprintln!("  mr-fetch majsoul --amae-player ID [--count N] [--refresh-amae] [--amae-token TOKEN] [--library DIR]");
+    eprintln!("  mr-fetch majsoul --amae-player ID [--count N] [--refresh-amae] [--recheck-unavailable] [--amae-token TOKEN] [--library DIR]");
     eprintln!("  mr-fetch majsoul --list [--count N]");
 }
 

@@ -151,7 +151,8 @@ private:
     void start_majsoul_fetch(const std::vector<std::string> &links,
                              const std::string &amae_player, int depth,
                              const std::string &amae_token,
-                             bool refresh_amae = false);
+                             bool refresh_amae = false,
+                             bool recheck_unavailable = false);
     void load_overview();
     bool run_stats_json(std::string &out, std::string &err);
     void load_stats();
@@ -379,6 +380,7 @@ private:
     size_t majsoul_skipped_ = 0;
     size_t majsoul_failed_ = 0;
     size_t majsoul_unavailable_ = 0;
+    size_t majsoul_unavailable_skipped_ = 0;
     std::string majsoul_error_;
     std::string majsoul_warning_;
     std::string majsoul_status_;

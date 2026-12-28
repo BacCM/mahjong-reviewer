@@ -5187,6 +5187,13 @@ void App::open_majsoul_dialog() {
     gtk_label_set_line_wrap(GTK_LABEL(tok_status), TRUE);
     gtk_style_context_add_class(gtk_widget_get_style_context(tok_status), "dim");
     gtk_grid_attach(GTK_GRID(amae_grid), tok_status, 0, 4, 3, 1);
+    GtkWidget *recheck_unavail = gtk_check_button_new_with_label(
+        "Перепроверить недоступные (540/541)");
+    gtk_widget_set_tooltip_text(
+        recheck_unavail,
+        "По умолчанию уже помеченные недоступными старые записи не "
+        "запрашиваются у сервера. Отметьте, чтобы проверить их снова.");
+    gtk_grid_attach(GTK_GRID(amae_grid), recheck_unavail, 0, 5, 3, 1);
     token_dialog_amae_entry_ = amae_entry;
     token_dialog_token_entry_ = tok_entry;
     token_dialog_status_ = tok_status;
@@ -5260,6 +5267,8 @@ void App::open_majsoul_dialog() {
             trimmed(gtk_entry_get_text(GTK_ENTRY(tok_entry)));
         bool refresh_amae =
             gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(refresh_amae));
+        bool recheck_unavailable = gtk_toggle_button_get_active(
+            GTK_TOGGLE_BUTTON(recheck_unavail));
         if (links.empty() && amae_id.empty()) {
             std::string links_path = app_home() + "/downloads/links.txt";
             std::ifstream lf(links_path);
@@ -5297,7 +5306,8 @@ void App::open_majsoul_dialog() {
         token_dialog_status_ = nullptr;
         token_dialog_stop_ = nullptr;
         gtk_widget_destroy(dialog);
-        start_majsoul_fetch(links, amae_id, depth, amae_token, refresh_amae);
+        start_majsoul_fetch(links, amae_id, depth, amae_token, refresh_amae,
+                            recheck_unavailable);
         return;
     }
     stop_token_wait();
@@ -5318,7 +5328,8 @@ void App::append_majsoul_log(const std::string &line) {
 
 void App::start_majsoul_fetch(const std::vector<std::string> &links,
                               const std::string &amae_player, int depth,
-                              const std::string &amae_token, bool refresh_amae) {
+                              const std::string &amae_token, bool refresh_amae,
+                              bool recheck_unavailable) {
     if (majsoul_proc_ || batch_proc_) {
         show_error("Дождитесь завершения текущего разбора или скачивания.");
         return;
@@ -5338,7 +5349,9 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
             f << "START amae_player=" << amae_player
               << " count=" << limit << " links=" << links.size()
               << " token=" << (amae_token.empty() ? "file/env" : "dialog")
-              << " refresh=" << (refresh_amae ? 1 : 0) << "\n";
+              << " refresh=" << (refresh_amae ? 1 : 0)
+              << " recheck_unavailable=" << (recheck_unavailable ? 1 : 0)
+              << "\n";
         }
     }
     std::vector<std::string> args = {cli, "majsoul", "--json"};
@@ -5349,6 +5362,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
         args.push_back(std::to_string(limit));
     }
     if (refresh_amae) args.push_back("--refresh-amae");
+    if (recheck_unavailable) args.push_back("--recheck-unavailable");
     if (!amae_token.empty()) {
         args.push_back("--amae-token");
         args.push_back(amae_token);
@@ -5378,6 +5392,7 @@ void App::start_majsoul_fetch(const std::vector<std::string> &links,
     majsoul_skipped_ = 0;
     majsoul_failed_ = 0;
     majsoul_unavailable_ = 0;
+    majsoul_unavailable_skipped_ = 0;
     majsoul_error_.clear();
     majsoul_warning_.clear();
     majsoul_proc_done_ = false;
@@ -5520,6 +5535,15 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
                                (uuid.empty() ? e : (uuid + " (" + e + ")")));
         set_status("Недоступно игр: " +
                    std::to_string(self->majsoul_unavailable_));
+    } else if (event == "unavailable_cached") {
+        std::string uuid = ev.value("uuid", "");
+        std::string code = ev.value("code", "540");
+        self->majsoul_unavailable_skipped_++;
+        if (!uuid.empty())
+            self->batch_log_append("Пропущено (ранее недоступно, " + code +
+                                   "): " + uuid);
+        set_status("Пропущено недоступных: " +
+                   std::to_string(self->majsoul_unavailable_skipped_));
     } else if (event == "error") {
         std::string e = ev.value("error", "");
         std::string uuid = ev.value("uuid", "");
@@ -5535,14 +5559,20 @@ void App::on_majsoul_stdout(GObject *source, GAsyncResult *res,
         int skipped = ev.value("skipped", 0);
         int errors = ev.value("errors", 0);
         int unavailable = ev.value("unavailable", 0);
+        int unavailable_skipped = ev.value("unavailable_skipped", 0);
         self->majsoul_failed_ = (size_t)errors;
         self->majsoul_unavailable_ = (size_t)unavailable;
+        self->majsoul_unavailable_skipped_ = (size_t)unavailable_skipped;
         std::string msg = "Итог: найдено " + std::to_string(self->majsoul_total_) +
                           " · уже было " + std::to_string(skipped) +
                           " · скачано " + std::to_string(saved) +
                           " · ошибок " + std::to_string(errors);
-        if (unavailable > 0)
-            msg += " · недоступно " + std::to_string(unavailable);
+        int unavailable_total = unavailable + unavailable_skipped;
+        if (unavailable_total > 0)
+            msg += " · недоступно " + std::to_string(unavailable_total);
+        if (unavailable_skipped > 0)
+            msg += " (пропущено известных: " +
+                   std::to_string(unavailable_skipped) + ")";
         self->batch_log_append(msg);
         set_status(msg);
     }
@@ -5602,7 +5632,8 @@ void App::maybe_finish_majsoul() {
         std::ostringstream end;
         end << "END total=" << majsoul_total_ << " skipped=" << majsoul_skipped_
             << " added=" << majsoul_added_ << " failed=" << majsoul_failed_
-            << " unavailable=" << majsoul_unavailable_;
+            << " unavailable=" << majsoul_unavailable_
+            << " unavailable_skipped=" << majsoul_unavailable_skipped_;
         append_majsoul_log(end.str());
     }
     std::ostringstream counts;
@@ -5610,8 +5641,10 @@ void App::maybe_finish_majsoul() {
            << " · уже было: " << majsoul_skipped_
            << " · скачано: " << majsoul_added_
            << " · ошибок: " << majsoul_failed_;
-    if (majsoul_unavailable_ > 0)
-        counts << " · недоступно: " << majsoul_unavailable_;
+    size_t unavailable_total =
+        majsoul_unavailable_ + majsoul_unavailable_skipped_;
+    if (unavailable_total > 0)
+        counts << " · недоступно: " << unavailable_total;
     if (majsoul_added_ == 0 && (majsoul_failed_ > 0 || !majsoul_error_.empty())) {
         std::string err = majsoul_error_.empty() ? "не удалось сохранить новые игры"
                                                   : majsoul_error_;
@@ -5646,6 +5679,15 @@ void App::maybe_finish_majsoul() {
         std::string extra =
             "Недоступно на сервере (старые записи, ошибка 540/541): " +
             std::to_string(majsoul_unavailable_) + "\nЖурнал: " + log_path;
+        if (majsoul_warning_.empty()) majsoul_warning_ = extra;
+        else majsoul_warning_ += "\n" + extra;
+    }
+    if (majsoul_unavailable_skipped_ > 0 &&
+        (majsoul_failed_ > 0 || majsoul_unavailable_ > 0)) {
+        std::string extra =
+            "Пропущено уже известных недоступных: " +
+            std::to_string(majsoul_unavailable_skipped_) +
+            " (перепроверить можно флажком «Перепроверить недоступные»)";
         if (majsoul_warning_.empty()) majsoul_warning_ = extra;
         else majsoul_warning_ += "\n" + extra;
     }
